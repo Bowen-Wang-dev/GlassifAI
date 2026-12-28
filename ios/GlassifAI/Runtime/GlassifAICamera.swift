@@ -8,7 +8,8 @@ final class GlassifAICamera: NSObject, ObservableObject {
   @Published private(set) var isRunning = false
   @Published private(set) var errorMessage: String?
 
-  let captureSession = AVCaptureSession()
+  private let captureSession: AVCaptureSession
+  let previewSurface: GlassifAICameraPreview.Surface
   var onVisionJPEG: ((Data) -> Void)?
 
   private let sessionQueue = DispatchQueue(label: "ai.glassifai.camera.session")
@@ -16,6 +17,13 @@ final class GlassifAICamera: NSObject, ObservableObject {
   private let ciContext = CIContext()
   private var configured = false
   private var lastVisionFrame = Date.distantPast
+
+  override init() {
+    let session = AVCaptureSession()
+    captureSession = session
+    previewSurface = GlassifAICameraPreview.Surface(session: session)
+    super.init()
+  }
 
   func start() async {
     let authorized = await requestPermission()
@@ -115,22 +123,96 @@ extension GlassifAICamera: AVCaptureVideoDataOutputSampleBufferDelegate {
 }
 
 struct GlassifAICameraPreview: UIViewRepresentable {
-  let session: AVCaptureSession
+  let surface: Surface
+  let isExpanded: Bool
 
   func makeUIView(context: Context) -> PreviewView {
-    let view = PreviewView()
-    view.previewLayer.session = session
-    view.previewLayer.videoGravity = .resizeAspectFill
-    return view
+    PreviewView(isExpanded: isExpanded)
   }
 
   func updateUIView(_ uiView: PreviewView, context: Context) {
-    uiView.previewLayer.session = session
+    uiView.setSurface(surface)
+  }
+
+  static func dismantleUIView(_ uiView: PreviewView, coordinator: ()) {
+    uiView.setSurface(nil)
+  }
+
+  @MainActor
+  final class Surface {
+    let previewLayer: AVCaptureVideoPreviewLayer
+    private weak var thumbnail: PreviewView?
+    private weak var expanded: PreviewView?
+
+    init(session: AVCaptureSession) {
+      previewLayer = AVCaptureVideoPreviewLayer(session: session)
+      previewLayer.videoGravity = .resizeAspectFill
+    }
+
+    func updateHost(_ view: PreviewView, isVisible: Bool) {
+      if view.isExpanded {
+        if isVisible {
+          expanded = view
+        } else if expanded === view {
+          expanded = nil
+        }
+      } else {
+        if isVisible {
+          thumbnail = view
+        } else if thumbnail === view {
+          thumbnail = nil
+        }
+      }
+
+      // Keep one preview connection to the running capture session. Moving the
+      // layer between views avoids reconfiguring it during sheet transitions.
+      let target = expanded ?? thumbnail
+      guard previewLayer.superlayer !== target?.layer else { return }
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      previewLayer.removeFromSuperlayer()
+      if let target {
+        previewLayer.frame = target.bounds
+        target.layer.addSublayer(previewLayer)
+      }
+      CATransaction.commit()
+    }
   }
 
   final class PreviewView: UIView {
-    override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
-    var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+    let isExpanded: Bool
+    private var surface: Surface?
+
+    init(isExpanded: Bool) {
+      self.isExpanded = isExpanded
+      super.init(frame: .zero)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("Use init(isExpanded:)") }
+
+    func setSurface(_ surface: Surface?) {
+      guard self.surface !== surface else { return }
+      self.surface?.updateHost(self, isVisible: false)
+      self.surface = surface
+      surface?.updateHost(self, isVisible: window != nil)
+    }
+
+    override func didMoveToWindow() {
+      super.didMoveToWindow()
+      surface?.updateHost(self, isVisible: window != nil)
+    }
+
+    override func layoutSubviews() {
+      super.layoutSubviews()
+      guard let previewLayer = surface?.previewLayer, previewLayer.superlayer === layer else {
+        return
+      }
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      previewLayer.frame = bounds
+      CATransaction.commit()
+    }
   }
 }
 

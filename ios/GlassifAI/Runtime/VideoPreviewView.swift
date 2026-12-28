@@ -1,4 +1,3 @@
-import AVFoundation
 import SwiftUI
 import UIKit
 
@@ -6,21 +5,22 @@ import UIKit
 /// Presentation and dismissal never start, stop, or reconfigure capture.
 struct VideoFrameView: View {
   let source: CaptureSource
-  let cameraSession: AVCaptureSession?
+  let cameraPreview: GlassifAICameraPreview.Surface?
   let glassesImage: UIImage?
   let isLive: Bool
+  var isExpanded = false
 
   var body: some View {
     GeometryReader { geometry in
       Group {
-        if isLive, source == .iPhoneCamera, let cameraSession {
-          GlassifAICameraPreview(session: cameraSession)
+        if isLive, source == .iPhoneCamera, let cameraPreview {
+          GlassifAICameraPreview(surface: cameraPreview, isExpanded: isExpanded)
         } else if isLive, let glassesImage {
           Image(uiImage: glassesImage).resizable().scaledToFill()
         } else {
           Color(uiColor: .secondarySystemBackground)
             .overlay {
-              Image(systemName: source == .glasses ? "eyeglasses" : "camera")
+              Image(systemName: "video.slash")
                 .font(.largeTitle)
                 .foregroundStyle(.secondary)
             }
@@ -34,7 +34,7 @@ struct VideoFrameView: View {
 
 struct VideoPreviewView: View {
   let source: CaptureSource
-  let cameraSession: AVCaptureSession?
+  let cameraPreview: GlassifAICameraPreview.Surface?
   let glassesImage: UIImage?
   let isLive: Bool
   let status: String
@@ -47,7 +47,8 @@ struct VideoPreviewView: View {
       ScrollView {
         VStack(alignment: .leading, spacing: 20) {
           VideoFrameView(
-            source: source, cameraSession: cameraSession, glassesImage: glassesImage, isLive: isLive
+            source: source, cameraPreview: cameraPreview, glassesImage: glassesImage,
+            isLive: isLive, isExpanded: true
           )
           .aspectRatio(0.75, contentMode: .fit)
           .clipShape(RoundedRectangle(cornerRadius: 16))
@@ -78,13 +79,13 @@ struct VideoPreviewView: View {
 #if DEBUG
   #Preview("Video unavailable · Light") {
     VideoPreviewView(
-      source: .glasses, cameraSession: nil, glassesImage: nil, isLive: false,
+      source: .glasses, cameraPreview: nil, glassesImage: nil, isLive: false,
       status: "Waiting for glasses", detail: "Open your glasses and keep them near your iPhone.",
       needsSystemSettings: false)
   }
   #Preview("Camera permission · Dark") {
     VideoPreviewView(
-      source: .iPhoneCamera, cameraSession: nil, glassesImage: nil, isLive: false,
+      source: .iPhoneCamera, cameraPreview: nil, glassesImage: nil, isLive: false,
       status: "Camera access needed",
       detail: "Allow Camera access for GlassifAI in iPhone Settings.",
       needsSystemSettings: true
