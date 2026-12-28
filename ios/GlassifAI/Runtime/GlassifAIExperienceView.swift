@@ -138,7 +138,7 @@ struct GlassifAIExperienceView: View {
     .sheet(isPresented: $showSettings) { SettingsView() }
     .sheet(isPresented: $showVideo) {
       VideoPreviewView(
-        source: captureSource, cameraPreview: camera.previewSurface,
+        source: captureSource, camera: camera,
         glassesImage: glassesImage, isLive: videoIsLive, status: videoStatus,
         detail: videoDetail, needsSystemSettings: needsSystemSettings)
     }
@@ -191,7 +191,7 @@ struct GlassifAIExperienceView: View {
     } label: {
       HStack(spacing: 16) {
         VideoFrameView(
-          source: captureSource, cameraPreview: camera.previewSurface,
+          source: captureSource, camera: camera,
           glassesImage: glassesImage, isLive: videoIsLive
         )
         .frame(width: 88, height: 66)

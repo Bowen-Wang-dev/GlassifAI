@@ -2,14 +2,15 @@ import AVFoundation
 import CoreImage
 import SwiftUI
 import UIKit
+import os
 
 @MainActor
 final class GlassifAICamera: NSObject, ObservableObject {
   @Published private(set) var isRunning = false
   @Published private(set) var errorMessage: String?
 
-  private let captureSession: AVCaptureSession
-  let previewSurface: GlassifAICameraPreview.Surface
+  let captureSession = AVCaptureSession()
+  let expandedPreview = ExpandedCameraPreview.Feed()
   var onVisionJPEG: ((Data) -> Void)?
 
   private let sessionQueue = DispatchQueue(label: "ai.glassifai.camera.session")
@@ -17,13 +18,6 @@ final class GlassifAICamera: NSObject, ObservableObject {
   private let ciContext = CIContext()
   private var configured = false
   private var lastVisionFrame = Date.distantPast
-
-  override init() {
-    let session = AVCaptureSession()
-    captureSession = session
-    previewSurface = GlassifAICameraPreview.Surface(session: session)
-    super.init()
-  }
 
   func start() async {
     let authorized = await requestPermission()
@@ -111,6 +105,7 @@ extension GlassifAICamera: AVCaptureVideoDataOutputSampleBufferDelegate {
     from connection: AVCaptureConnection
   ) {
     guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+    expandedPreview.enqueue(sampleBuffer)
     Task { @MainActor [weak self] in
       guard let self, Date().timeIntervalSince(self.lastVisionFrame) >= 1 else { return }
       self.lastVisionFrame = Date()
@@ -123,95 +118,91 @@ extension GlassifAICamera: AVCaptureVideoDataOutputSampleBufferDelegate {
 }
 
 struct GlassifAICameraPreview: UIViewRepresentable {
-  let surface: Surface
-  let isExpanded: Bool
+  let session: AVCaptureSession
 
   func makeUIView(context: Context) -> PreviewView {
-    PreviewView(isExpanded: isExpanded)
+    let view = PreviewView()
+    view.previewLayer.videoGravity = .resizeAspectFill
+    return view
   }
 
   func updateUIView(_ uiView: PreviewView, context: Context) {
-    uiView.setSurface(surface)
-  }
-
-  static func dismantleUIView(_ uiView: PreviewView, coordinator: ()) {
-    uiView.setSurface(nil)
-  }
-
-  @MainActor
-  final class Surface {
-    let previewLayer: AVCaptureVideoPreviewLayer
-    private weak var thumbnail: PreviewView?
-    private weak var expanded: PreviewView?
-
-    init(session: AVCaptureSession) {
-      previewLayer = AVCaptureVideoPreviewLayer(session: session)
-      previewLayer.videoGravity = .resizeAspectFill
-    }
-
-    func updateHost(_ view: PreviewView, isVisible: Bool) {
-      if view.isExpanded {
-        if isVisible {
-          expanded = view
-        } else if expanded === view {
-          expanded = nil
-        }
-      } else {
-        if isVisible {
-          thumbnail = view
-        } else if thumbnail === view {
-          thumbnail = nil
-        }
-      }
-
-      // Keep one preview connection to the running capture session. Moving the
-      // layer between views avoids reconfiguring it during sheet transitions.
-      let target = expanded ?? thumbnail
-      guard previewLayer.superlayer !== target?.layer else { return }
-      CATransaction.begin()
-      CATransaction.setDisableActions(true)
-      previewLayer.removeFromSuperlayer()
-      if let target {
-        previewLayer.frame = target.bounds
-        target.layer.addSublayer(previewLayer)
-      }
-      CATransaction.commit()
+    if uiView.previewLayer.session !== session {
+      uiView.previewLayer.session = session
     }
   }
 
   final class PreviewView: UIView {
-    let isExpanded: Bool
-    private var surface: Surface?
+    override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
+    var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+  }
+}
 
-    init(isExpanded: Bool) {
-      self.isExpanded = isExpanded
-      super.init(frame: .zero)
+/// Draws from the camera's existing video data output so presenting the sheet
+/// never moves or interrupts the thumbnail's native preview layer.
+struct ExpandedCameraPreview: UIViewRepresentable {
+  let feed: Feed
+
+  func makeUIView(context: Context) -> PreviewView {
+    let view = PreviewView()
+    view.displayLayer.videoGravity = .resizeAspectFill
+    return view
+  }
+
+  func updateUIView(_ uiView: PreviewView, context: Context) {
+    uiView.setFeed(feed)
+  }
+
+  static func dismantleUIView(_ uiView: PreviewView, coordinator: ()) {
+    uiView.setFeed(nil)
+  }
+
+  final class PreviewView: UIView {
+    override class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
+    var displayLayer: AVSampleBufferDisplayLayer { layer as! AVSampleBufferDisplayLayer }
+    private var feed: Feed?
+
+    func setFeed(_ feed: Feed?) {
+      guard self.feed !== feed else { return }
+      let renderer = displayLayer.sampleBufferRenderer
+      self.feed?.disconnect(renderer)
+      self.feed = feed
+      feed?.connect(renderer)
+    }
+  }
+
+  final class Feed: Sendable {
+    private let renderer = OSAllocatedUnfairLock<AVSampleBufferVideoRenderer?>(initialState: nil)
+
+    func connect(_ videoRenderer: AVSampleBufferVideoRenderer) {
+      renderer.withLock { $0 = videoRenderer }
     }
 
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError("Use init(isExpanded:)") }
-
-    func setSurface(_ surface: Surface?) {
-      guard self.surface !== surface else { return }
-      self.surface?.updateHost(self, isVisible: false)
-      self.surface = surface
-      surface?.updateHost(self, isVisible: window != nil)
-    }
-
-    override func didMoveToWindow() {
-      super.didMoveToWindow()
-      surface?.updateHost(self, isVisible: window != nil)
-    }
-
-    override func layoutSubviews() {
-      super.layoutSubviews()
-      guard let previewLayer = surface?.previewLayer, previewLayer.superlayer === layer else {
-        return
+    func disconnect(_ videoRenderer: AVSampleBufferVideoRenderer) {
+      renderer.withLock {
+        if $0 === videoRenderer { $0 = nil }
       }
-      CATransaction.begin()
-      CATransaction.setDisableActions(true)
-      previewLayer.frame = bounds
-      CATransaction.commit()
+    }
+
+    func enqueue(_ sampleBuffer: CMSampleBuffer) {
+      guard let videoRenderer = renderer.withLock({ $0 }) else { return }
+      if videoRenderer.requiresFlushToResumeDecoding {
+        videoRenderer.flush()
+      }
+      guard videoRenderer.isReadyForMoreMediaData else { return }
+      if let attachments = CMSampleBufferGetSampleAttachmentsArray(
+        sampleBuffer, createIfNecessary: true),
+        CFArrayGetCount(attachments) > 0,
+        let first = CFArrayGetValueAtIndex(attachments, 0)
+      {
+        let sampleAttachments = Unmanaged<CFMutableDictionary>.fromOpaque(first)
+          .takeUnretainedValue()
+        CFDictionarySetValue(
+          sampleAttachments,
+          Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+          Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+      }
+      videoRenderer.enqueue(sampleBuffer)
     }
   }
 }
