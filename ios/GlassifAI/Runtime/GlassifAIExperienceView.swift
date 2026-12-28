@@ -161,8 +161,10 @@ struct GlassifAIExperienceView: View {
     .onChange(of: scenePhase) { _, phase in
       if phase == .active { refreshDeviceStatus() }
     }
-    .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) {
-      _ in
+    .onReceive(
+      NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
+        .receive(on: RunLoop.main)
+    ) { _ in
       refreshDeviceStatus()
     }
   }
