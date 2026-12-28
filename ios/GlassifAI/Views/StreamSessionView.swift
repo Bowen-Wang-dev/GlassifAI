@@ -100,20 +100,24 @@ struct StreamSessionView: View {
       NotificationCenter.default.publisher(
         for: AVCaptureSession.runtimeErrorNotification,
         object: camera.captureSession
-      ).receive(on: RunLoop.main)
-    ) { _ in
+      )
+      .compactMap { [camera] _ in camera.captureGeneration }
+      .receive(on: RunLoop.main)
+    ) { id in
       cameraControls.captureFailed(
-        .iPhoneCamera, id: nil, message: "The iPhone camera stopped. Turn it on to try again.")
+        .iPhoneCamera, id: id, message: "The iPhone camera stopped. Turn it on to try again.")
     }
     .onReceive(
       NotificationCenter.default.publisher(
         for: AVCaptureSession.wasInterruptedNotification,
         object: camera.captureSession
-      ).receive(on: RunLoop.main)
-    ) { _ in
+      )
+      .compactMap { [camera] _ in camera.captureGeneration }
+      .receive(on: RunLoop.main)
+    ) { id in
       if camera.captureSession.isInterrupted {
         cameraControls.captureFailed(
-          .iPhoneCamera, id: nil,
+          .iPhoneCamera, id: id,
           message: "The iPhone camera was interrupted. Turn it on to try again.")
       }
     }
@@ -121,11 +125,13 @@ struct StreamSessionView: View {
       NotificationCenter.default.publisher(
         for: AVCaptureSession.didStopRunningNotification,
         object: camera.captureSession
-      ).receive(on: RunLoop.main)
-    ) { _ in
+      )
+      .compactMap { [camera] _ in camera.captureGeneration }
+      .receive(on: RunLoop.main)
+    ) { id in
       if cameraControls.state == .on, !camera.captureSession.isRunning {
         cameraControls.captureFailed(
-          .iPhoneCamera, id: nil, message: "The iPhone camera stopped. Turn it on to try again.")
+          .iPhoneCamera, id: id, message: "The iPhone camera stopped. Turn it on to try again.")
       }
     }
     .onDisappear {

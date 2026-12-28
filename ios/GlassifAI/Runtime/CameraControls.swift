@@ -21,6 +21,11 @@ final class CameraControls {
   @ObservationIgnored private var failure: String?
   @ObservationIgnored private var phoneInBackground = false
 
+  var needsStopRetry: Bool {
+    guard case .failed = state else { return false }
+    return capture != nil
+  }
+
   func select(_ source: CaptureSource) {
     guard source != self.source else { return }
     self.source = source

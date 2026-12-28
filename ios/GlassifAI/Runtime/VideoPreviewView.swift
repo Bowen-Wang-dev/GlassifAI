@@ -42,7 +42,7 @@ struct VideoPreviewView: View {
   let glassesImage: UIImage?
   let isLive: Bool
   let status: String
-  let detail: String
+  let detail: String?
   let needsSystemSettings: Bool
   @Environment(\.dismiss) private var dismiss
 
@@ -61,7 +61,7 @@ struct VideoPreviewView: View {
           .accessibilityAddTraits(.isImage)
           Label(status, systemImage: isLive ? "video.fill" : "video.slash")
             .font(.headline)
-          Text(detail).foregroundStyle(.secondary)
+          if let detail { Text(detail).foregroundStyle(.secondary) }
           if needsSystemSettings { OpenSystemSettingsButton() }
           Text("Visual questions use the selected camera source.")
             .font(.footnote)

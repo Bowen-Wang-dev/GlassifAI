@@ -123,9 +123,11 @@ class StreamSessionViewModel: ObservableObject {
   private var lastVisionFrameAt = Date.distantPast
 
   private func setupVideoDecoder(id: UUID) {
-    videoDecoder.setFrameCallback { [weak self] decodedFrame in
-      Task { @MainActor [weak self] in
-        guard let self, self.captureID == id, self.isCaptureCurrent?() == true,
+    let decoder = videoDecoder
+    decoder.setFrameCallback { [weak self, weak decoder] decodedFrame in
+      Task { @MainActor [weak self, weak decoder] in
+        guard let self, let decoder, self.videoDecoder === decoder,
+          self.captureID == id, self.isCaptureCurrent?() == true,
           self.camera?.stream.state == .streaming
         else { return }
         let pixelBuffer = decodedFrame.pixelBuffer
@@ -171,7 +173,12 @@ class StreamSessionViewModel: ObservableObject {
         guard stream.state == state else { return }
         self.updateStatusFromState(state)
         self.onStreamPaused?(state != .streaming, id)
-        if state != .streaming { self.clearFrames() }
+        if state != .streaming {
+          self.clearFrames()
+          self.videoDecoder.invalidateSession()
+          self.videoDecoder = VideoDecoder()
+          self.setupVideoDecoder(id: id)
+        }
         if state == .stopped, stream.state == .stopped {
           self.onCaptureFailure?(id, self.failureMessage)
           if self.onCaptureFailure == nil { self.stopSession() }

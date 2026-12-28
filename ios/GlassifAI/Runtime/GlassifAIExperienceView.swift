@@ -57,9 +57,9 @@ struct GlassifAIExperienceView: View {
     }
   }
 
-  private var videoDetail: String {
+  private var videoDetail: String? {
     if case .failed(let message) = cameraControls.state { return message }
-    return videoStatus
+    return nil
   }
 
   private var needsSystemSettings: Bool {
@@ -89,7 +89,7 @@ struct GlassifAIExperienceView: View {
           }
           sessionStatus
           videoPreviewButton
-          if case .failed = cameraControls.state {
+          if let videoDetail {
             VStack(alignment: .leading, spacing: 8) {
               Text(videoDetail).font(.subheadline).foregroundStyle(.secondary)
               if needsSystemSettings { OpenSystemSettingsButton() }
@@ -113,6 +113,8 @@ struct GlassifAIExperienceView: View {
       .safeAreaInset(edge: .bottom, spacing: 0) {
         ConversationActions(
           presentation: presentation,
+          camera: cameraControls,
+          cameraStatus: videoStatus,
           onCall: {
             Task {
               if voice.isActive {
@@ -184,17 +186,7 @@ struct GlassifAIExperienceView: View {
         Text(message).font(.subheadline).foregroundStyle(.secondary)
       }
       SessionStatusRow(title: "Video", value: videoStatus, symbol: "video")
-      Button {
-        cameraControls.request(!cameraControls.wantsCamera)
-      } label: {
-        Label(
-          cameraControls.wantsCamera ? "Turn camera off" : "Turn camera on",
-          systemImage: cameraControls.wantsCamera ? "video.slash" : "video"
-        )
-        .frame(minHeight: 44)
-      }
-      .nativeActionStyle()
-      .accessibilityValue(videoStatus)
+
     }
   }
 

@@ -1,4 +1,4 @@
-import AVFoundation
+@preconcurrency import AVFoundation
 import CoreImage
 import SwiftUI
 import UIKit
@@ -12,6 +12,7 @@ final class GlassifAICamera: NSObject, ObservableObject {
   let expandedPreview = ExpandedCameraPreview.Feed()
   var onVisionJPEG: ((Data, UUID) -> Void)?
   private let frameID = OSAllocatedUnfairLock<UUID?>(initialState: nil)
+  nonisolated var captureGeneration: UUID? { frameID.withLock { $0 } }
 
   private let sessionQueue = DispatchQueue(label: "ai.glassifai.camera.session")
   private let outputQueue = DispatchQueue(label: "ai.glassifai.camera.frames")
@@ -77,15 +78,15 @@ final class GlassifAICamera: NSObject, ObservableObject {
   private func configureIfNeeded() async throws {
     guard !configured else { return }
     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-      sessionQueue.async { [weak self] in
+      sessionQueue.async { [weak self, captureSession, outputQueue] in
         guard let self else {
           continuation.resume(throwing: CameraError.unavailable)
           return
         }
         do {
-          self.captureSession.beginConfiguration()
-          defer { self.captureSession.commitConfiguration() }
-          self.captureSession.sessionPreset = .high
+          captureSession.beginConfiguration()
+          defer { captureSession.commitConfiguration() }
+          captureSession.sessionPreset = .high
           guard
             let device = AVCaptureDevice.default(
               .builtInWideAngleCamera, for: .video, position: .back)
@@ -93,29 +94,29 @@ final class GlassifAICamera: NSObject, ObservableObject {
             throw CameraError.unavailable
           }
           let input = try AVCaptureDeviceInput(device: device)
-          guard self.captureSession.canAddInput(input) else { throw CameraError.unavailable }
+          guard captureSession.canAddInput(input) else { throw CameraError.unavailable }
 
           let output = AVCaptureVideoDataOutput()
           output.alwaysDiscardsLateVideoFrames = true
           output.videoSettings = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
           ]
-          output.setSampleBufferDelegate(self, queue: self.outputQueue)
-          guard self.captureSession.canAddOutput(output) else { throw CameraError.unavailable }
-          self.captureSession.addInput(input)
-          self.captureSession.addOutput(output)
+          output.setSampleBufferDelegate(self, queue: outputQueue)
+          guard captureSession.canAddOutput(output) else { throw CameraError.unavailable }
+          captureSession.addInput(input)
+          captureSession.addOutput(output)
           if let connection = output.connection(with: .video),
             connection.isVideoRotationAngleSupported(90)
           {
             connection.videoRotationAngle = 90
           }
-          self.configured = true
           continuation.resume()
         } catch {
           continuation.resume(throwing: error)
         }
       }
     }
+    configured = true
   }
 }
 
@@ -225,7 +226,8 @@ struct ExpandedCameraPreview: UIViewRepresentable {
     }
 
     func enqueue(_ sampleBuffer: CMSampleBuffer) {
-      state.withLock { state in
+      // The buffer is rendered synchronously on the capture output queue.
+      state.withLockUnchecked { state in
         guard state.enabled, let videoRenderer = state.renderer else { return }
         if videoRenderer.requiresFlushToResumeDecoding {
           videoRenderer.flush()

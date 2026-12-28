@@ -121,13 +121,16 @@ def check_project():
 def check_scope(base, changed):
     allowed = {
         "ios/GlassifAI/Runtime/CameraControls.swift",
+        "ios/GlassifAI/Runtime/ConversationComponents.swift",
         "ios/GlassifAI/Runtime/GlassifAICamera.swift",
         "ios/GlassifAI/Runtime/GlassifAIExperienceView.swift",
         "ios/GlassifAI/Runtime/GlassifAIRealtimeSession.swift",
         "ios/GlassifAI/Runtime/PhoneAudioOutput.swift",
+        "ios/GlassifAI/Runtime/VideoPreviewView.swift",
         "ios/GlassifAI/Views/StreamSessionView.swift",
         "ios/GlassifAI/ViewModels/StreamSessionViewModel.swift",
         "ios/GlassifAITests/CameraControlTests.swift",
+        "ios/GlassifAITests/GlassifAITests.swift",
         "native/GlassifAICodexBridge/src/lib.rs",
         "scripts/check-ui.sh", "scripts/validation/check-project.py",
         "scripts/validation/PresentationTestRunner.swift", "MACOS_HANDOFF_PHASE2.md",

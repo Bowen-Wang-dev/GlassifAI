@@ -48,31 +48,40 @@ struct ConversationCaption: View {
 
 struct ConversationActions: View {
   let presentation: ConversationPresentation
+  let camera: CameraControls
+  let cameraStatus: String
   let onCall: () -> Void
   let onMicrophone: () -> Void
   let onInterrupt: () -> Void
+  @Environment(\.dynamicTypeSize) private var typeSize
 
   var body: some View {
     NativeActionGroup {
-      VStack(spacing: 12) {
-        Button(action: onCall) {
-          Label(
-            presentation.primaryAction,
-            systemImage: presentation.isActive ? "phone.down.fill" : "waveform"
-          )
-          .frame(maxWidth: .infinity, minHeight: 44)
+      if presentation.isActive {
+        VStack(spacing: 12) {
+          callAction
+          HStack(spacing: 12) {
+            cameraAction
+            if !presentation.isConnecting {
+              microphoneAction
+              if presentation.phase == .speaking { interruptAction }
+            }
+          }
         }
-        .nativeActionStyle(prominent: true)
-        .tint(presentation.isActive ? .red : GlassifAITheme.accent)
-        .disabled(presentation.isConnecting)
-        .accessibilityHint(
-          presentation.isActive
-            ? "Ends ChatGPT voice" : "Starts a live ChatGPT voice conversation")
-
-        if presentation.isActive && !presentation.isConnecting {
-          ViewThatFits(in: .horizontal) {
-            HStack(spacing: 12) { secondaryActions }
-            VStack(spacing: 12) { secondaryActions }
+      } else if typeSize.isAccessibilitySize {
+        VStack(spacing: 12) {
+          callAction
+          cameraAction
+        }
+      } else {
+        ViewThatFits(in: .horizontal) {
+          HStack(spacing: 12) {
+            cameraAction
+            callAction
+          }
+          VStack(spacing: 12) {
+            callAction
+            cameraAction
           }
         }
       }
@@ -80,25 +89,88 @@ struct ConversationActions: View {
     .controlSize(.large)
   }
 
-  @ViewBuilder private var secondaryActions: some View {
-    Button(action: onMicrophone) {
-      Label(
-        presentation.isMicrophoneMuted ? "Unmute" : "Mute",
-        systemImage: presentation.isMicrophoneMuted ? "mic.fill" : "mic.slash.fill"
-      )
+  private var callAction: some View {
+    Button(action: onCall) {
+      Group {
+        if typeSize.isAccessibilitySize {
+          Text(accessibleSizeCallTitle)
+        } else {
+          Label(
+            presentation.primaryAction,
+            systemImage: presentation.isActive ? "phone.down.fill" : "waveform")
+        }
+      }
+      .multilineTextAlignment(.center)
+      .fixedSize(horizontal: false, vertical: true)
       .frame(maxWidth: .infinity, minHeight: 44)
     }
-    .nativeActionStyle()
-    .accessibilityLabel(presentation.isMicrophoneMuted ? "Unmute microphone" : "Mute microphone")
+    .nativeActionStyle(prominent: true)
+    .tint(presentation.isActive ? .red : GlassifAITheme.accent)
+    .disabled(presentation.isConnecting)
+    .accessibilityLabel(presentation.primaryAction)
+    .accessibilityHint(
+      presentation.isActive
+        ? "Ends ChatGPT voice" : "Starts a live ChatGPT voice conversation")
+  }
 
-    if presentation.phase == .speaking {
-      Button(action: onInterrupt) {
-        Label("Interrupt", systemImage: "hand.raised")
-          .frame(maxWidth: .infinity, minHeight: 44)
-      }
-      .nativeActionStyle()
-      .accessibilityHint("Stops the current response and keeps listening")
+  private var accessibleSizeCallTitle: LocalizedStringKey {
+    switch presentation.phase {
+    case .ready: "Start call"
+    case .failed: "Retry call"
+    case .connecting: "Connecting"
+    case .listening, .thinking, .speaking: "End call"
     }
+  }
+
+  private var cameraAction: some View {
+    let title =
+      camera.needsStopRetry
+      ? "Retry stopping camera"
+      : camera.wantsCamera ? "Turn camera off" : "Turn camera on"
+    return Button {
+      camera.request(!camera.wantsCamera && !camera.needsStopRetry)
+    } label: {
+      Group {
+        if camera.state == .starting || camera.state == .stopping {
+          ProgressView().controlSize(.regular)
+        } else {
+          Image(systemName: camera.state == .on ? "video.fill" : "video.slash")
+            .font(.body.weight(.semibold))
+        }
+      }
+      .frame(minWidth: 44, minHeight: 44)
+    }
+    .nativeActionStyle()
+    .buttonBorderShape(.circle)
+    .accessibilityLabel(title)
+    .accessibilityValue(cameraStatus)
+  }
+
+  private var microphoneAction: some View {
+    Button(action: onMicrophone) {
+      Label(
+        presentation.isMicrophoneMuted ? "Unmute microphone" : "Mute microphone",
+        systemImage: presentation.isMicrophoneMuted ? "mic.slash" : "mic.fill"
+      )
+      .labelStyle(.iconOnly)
+      .font(.body.weight(.semibold))
+      .frame(minWidth: 44, minHeight: 44)
+    }
+    .nativeActionStyle()
+    .buttonBorderShape(.circle)
+    .accessibilityValue(presentation.isMicrophoneMuted ? "Muted" : "On")
+  }
+
+  private var interruptAction: some View {
+    Button(action: onInterrupt) {
+      Label("Interrupt", systemImage: "hand.raised")
+        .labelStyle(.iconOnly)
+        .font(.body.weight(.semibold))
+        .frame(minWidth: 44, minHeight: 44)
+    }
+    .nativeActionStyle()
+    .buttonBorderShape(.circle)
+    .accessibilityHint("Stops the current response and keeps listening")
   }
 }
 
@@ -107,6 +179,7 @@ struct ConversationActions: View {
     let phase: ConversationPresentation.Phase
     var muted = false
     var permission = ConversationPresentation.MicrophonePermission.allowed
+    @State private var camera = CameraControls()
 
     private var presentation: ConversationPresentation {
       .init(phase: phase, isMicrophoneMuted: muted, microphonePermission: permission)
@@ -130,7 +203,8 @@ struct ConversationActions: View {
         .navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .bottom) {
           ConversationActions(
-            presentation: presentation, onCall: {}, onMicrophone: {}, onInterrupt: {}
+            presentation: presentation, camera: camera, cameraStatus: "Camera off",
+            onCall: {}, onMicrophone: {}, onInterrupt: {}
           )
           .padding().background(Color(uiColor: .systemBackground))
         }
