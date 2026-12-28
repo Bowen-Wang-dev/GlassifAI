@@ -1,7 +1,7 @@
 import AVFoundation
 import Combine
 import Foundation
-import LiveKitWebRTC
+@preconcurrency import LiveKitWebRTC
 
 @MainActor
 final class GlassifAIRealtimeSession: NSObject, ObservableObject {
@@ -35,6 +35,7 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
   private let factory = LKRTCPeerConnectionFactory()
   private var peer: LKRTCPeerConnection?
   private var sessionID = UUID()
+  private var pendingPreparation: Task<Void, Error>?
   private var pendingSignaling: Task<EmbeddedCodexResult, Error>?
   private var dataChannel: LKRTCDataChannel?
   private var audioTrack: LKRTCAudioTrack?
@@ -66,56 +67,15 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
     streamingCaptionText = ""
 
     do {
-      try configureAudioSession()
-      let configuration = LKRTCConfiguration()
-      configuration.sdpSemantics = .unifiedPlan
-      configuration.bundlePolicy = .maxBundle
-      configuration.continualGatheringPolicy = .gatherContinually
-      let constraints = LKRTCMediaConstraints(
-        mandatoryConstraints: nil,
-        optionalConstraints: ["DtlsSrtpKeyAgreement": "true"])
-      guard
-        let peer = factory.peerConnection(
-          with: configuration,
-          constraints: constraints,
-          delegate: self)
-      else {
-        throw RealtimeError.peerCreationFailed
-      }
-      self.peer = peer
+      // Finishing native cleanup from a cancelled connection precedes a retry.
+      if let pendingPreparation { _ = await pendingPreparation.result }
+      guard sessionID == id else { return }
+      let preparation = Task { try await prepareCall(id: id) }
+      pendingPreparation = preparation
+      try await preparation.value
+      guard sessionID == id, let peer, let channel = dataChannel else { return }
 
-      let audioConstraints = LKRTCMediaConstraints(
-        mandatoryConstraints: [
-          "googEchoCancellation": "true",
-          "googAutoGainControl": "true",
-          "googNoiseSuppression": "true",
-        ],
-        optionalConstraints: nil)
-      let source = factory.audioSource(with: audioConstraints)
-      let audioTrack = factory.audioTrack(with: source, trackId: "glassifai-audio")
-      self.audioTrack = audioTrack
-      audioTrack.isEnabled = !isMicrophoneMuted
-      guard peer.add(audioTrack, streamIds: ["glassifai"]) != nil else {
-        throw RealtimeError.audioTrackFailed
-      }
-
-      let videoTransceiver = LKRTCRtpTransceiverInit()
-      videoTransceiver.direction = .sendOnly
-      guard peer.addTransceiver(of: .video, init: videoTransceiver) != nil else {
-        throw RealtimeError.peerCreationFailed
-      }
-
-      let channelConfiguration = LKRTCDataChannelConfiguration()
-      channelConfiguration.isOrdered = true
-      channelConfiguration.isNegotiated = true
-      channelConfiguration.channelId = 0
-      guard let channel = peer.dataChannel(forLabel: "", configuration: channelConfiguration) else {
-        throw RealtimeError.dataChannelFailed
-      }
-      channel.delegate = self
-      dataChannel = channel
-
-      let offer = try await createOffer(peer: peer, constraints: constraints)
+      let offer = try await createOffer(peer: peer, constraints: Self.offerConstraints())
       guard self.peer === peer else { return }
       try await setLocalDescription(offer, peer: peer)
       for _ in 0..<25 where peer.iceGatheringState != .complete {
@@ -140,6 +100,112 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
       tearDown()
       state = .failed(error.localizedDescription)
     }
+  }
+
+  // The detached task assembles the WebRTC objects and hands them to the
+  // main actor before offer negotiation or UI updates.
+  private struct PreparedCall: @unchecked Sendable {
+    let peer: LKRTCPeerConnection
+    let channel: LKRTCDataChannel
+    let track: LKRTCAudioTrack
+    let preferredInputID: String?
+  }
+
+  private func prepareCall(id: UUID) async throws {
+    defer { pendingPreparation = nil }
+    guard sessionID == id else { return }
+    let policy = audioPolicy
+    let factory = factory
+    let prepared = try await Task.detached(priority: .userInitiated) { [self] in
+      try Self.prepareNativeCall(factory: factory, delegate: self, policy: policy)
+    }.value
+    guard sessionID == id else {
+      await Task.detached(priority: .userInitiated) {
+        prepared.peer.delegate = nil
+        prepared.peer.close()
+        Self.deactivateAudio(preferredInputID: prepared.preferredInputID)
+      }.value
+      return
+    }
+
+    peer = prepared.peer
+    audioTrack = prepared.track
+    prepared.track.isEnabled = !isMicrophoneMuted
+    dataChannel = prepared.channel
+    prepared.channel.delegate = self
+    preferredHFPInputID = prepared.preferredInputID
+    ownsAudioActivation = true
+    observeAudioSession(id: id)
+    if audioPolicy == policy {
+      updateAudioRoute()
+    } else {
+      refreshAudioRoute()
+    }
+  }
+
+  private nonisolated static func offerConstraints() -> LKRTCMediaConstraints {
+    LKRTCMediaConstraints(
+      mandatoryConstraints: nil,
+      optionalConstraints: ["DtlsSrtpKeyAgreement": "true"])
+  }
+
+  private nonisolated static func prepareNativeCall(
+    factory: LKRTCPeerConnectionFactory,
+    delegate: LKRTCPeerConnectionDelegate,
+    policy: ConversationAudioPolicy
+  ) throws -> PreparedCall {
+    let configuration = LKRTCConfiguration()
+    configuration.sdpSemantics = .unifiedPlan
+    configuration.bundlePolicy = .maxBundle
+    configuration.continualGatheringPolicy = .gatherContinually
+    guard
+      let peer = factory.peerConnection(
+        with: configuration,
+        constraints: Self.offerConstraints(),
+        delegate: delegate)
+    else {
+      throw RealtimeError.peerCreationFailed
+    }
+    var prepared = false
+    defer {
+      if !prepared {
+        peer.delegate = nil
+        peer.close()
+      }
+    }
+
+    let audioConstraints = LKRTCMediaConstraints(
+      mandatoryConstraints: [
+        "googEchoCancellation": "true",
+        "googAutoGainControl": "true",
+        "googNoiseSuppression": "true",
+      ],
+      optionalConstraints: nil)
+    let source = factory.audioSource(with: audioConstraints)
+    let audioTrack = factory.audioTrack(with: source, trackId: "glassifai-audio")
+    guard peer.add(audioTrack, streamIds: ["glassifai"]) != nil else {
+      throw RealtimeError.audioTrackFailed
+    }
+
+    let videoTransceiver = LKRTCRtpTransceiverInit()
+    videoTransceiver.direction = .sendOnly
+    guard peer.addTransceiver(of: .video, init: videoTransceiver) != nil else {
+      throw RealtimeError.peerCreationFailed
+    }
+
+    let channelConfiguration = LKRTCDataChannelConfiguration()
+    channelConfiguration.isOrdered = true
+    channelConfiguration.isNegotiated = true
+    channelConfiguration.channelId = 0
+    guard let channel = peer.dataChannel(forLabel: "", configuration: channelConfiguration) else {
+      throw RealtimeError.dataChannelFailed
+    }
+    var preferredInputID: String?
+    try activateAudio(policy: policy, preferredInputID: &preferredInputID)
+    prepared = true
+    return PreparedCall(
+      peer: peer, channel: channel, track: audioTrack,
+      preferredInputID: preferredInputID)
   }
 
   func stop() async {
@@ -410,7 +476,9 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
     refreshAudioRoute()
   }
 
-  private func categoryOptions(for session: AVAudioSession) -> AVAudioSession.CategoryOptions {
+  private nonisolated static func categoryOptions(
+    for session: AVAudioSession, policy: ConversationAudioPolicy
+  ) -> AVAudioSession.CategoryOptions {
     var options: AVAudioSession.CategoryOptions = [.mixWithOthers]
     if #available(iOS 26.0, *) {
       options.insert(.allowBluetoothHFP)
@@ -421,37 +489,46 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
       session.currentRoute.outputs.contains {
         $0.portType != .builtInSpeaker && $0.portType != .builtInReceiver
       } || (session.availableInputs?.contains { $0.portType != .builtInMic } ?? false)
-    if audioPolicy.defaultsToSpeaker(hasExternalRoute: hasExternalRoute) {
+    if policy.defaultsToSpeaker(hasExternalRoute: hasExternalRoute) {
       options.insert(.defaultToSpeaker)
     }
     return options
   }
 
-  private func configureAudioSession() throws {
+  private nonisolated static func activateAudio(
+    policy: ConversationAudioPolicy, preferredInputID: inout String?
+  ) throws {
     let rtc = LKRTCAudioSession.sharedInstance()
     rtc.lockForConfiguration()
     defer { rtc.unlockForConfiguration() }
-    try applyAudioPolicy(rtc)
-    try rtc.setActive(true)
-    ownsAudioActivation = true
+    do {
+      try applyAudioPolicy(policy, rtc, preferredInputID: &preferredInputID)
+      try rtc.setActive(true)
+    } catch {
+      try? clearPreferredHFP(rtc, preferredInputID: &preferredInputID)
+      throw error
+    }
+  }
+
+  private func observeAudioSession(id: UUID) {
+    let session = LKRTCAudioSession.sharedInstance().session
     let center = NotificationCenter.default
     for name in [
       AVAudioSession.routeChangeNotification, AVAudioSession.interruptionNotification,
       AVAudioSession.mediaServicesWereResetNotification,
     ] {
-      let observer = center.addObserver(forName: name, object: rtc.session, queue: nil) {
+      let observer = center.addObserver(forName: name, object: session, queue: nil) {
         [weak self] notification in
         let interruption = (notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt)
           .flatMap(AVAudioSession.InterruptionType.init(rawValue:))
         Task { @MainActor in
-          guard let self, self.ownsAudioActivation else { return }
+          guard let self, self.sessionID == id, self.ownsAudioActivation else { return }
           if let interruption { self.audioInterrupted = interruption == .began }
           self.refreshAudioRoute()
         }
       }
       audioObservers.append(observer)
     }
-    updateAudioRoute()
   }
 
   func refreshAudioRoute() {
@@ -461,7 +538,7 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
       rtc.lockForConfiguration()
       defer { rtc.unlockForConfiguration() }
       do {
-        try applyAudioPolicy(rtc)
+        try Self.applyAudioPolicy(audioPolicy, rtc, preferredInputID: &preferredHFPInputID)
       } catch {
         NSLog("[GlassifAI] Audio route update failed: %@", error.localizedDescription)
         errorMessage =
@@ -486,9 +563,11 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
   }
 
   // Use the same configuration lock and template as WebRTC's voice I/O unit.
-  private func applyAudioPolicy(_ rtc: LKRTCAudioSession) throws {
+  private nonisolated static func applyAudioPolicy(
+    _ policy: ConversationAudioPolicy, _ rtc: LKRTCAudioSession, preferredInputID: inout String?
+  ) throws {
     let session = rtc.session
-    let options = categoryOptions(for: session)
+    let options = categoryOptions(for: session, policy: policy)
     let configuration = LKRTCAudioSessionConfiguration.webRTC()
     let category = AVAudioSession.Category.playAndRecord
     let mode = AVAudioSession.Mode.voiceChat
@@ -503,24 +582,35 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
       configuration.categoryOptions = options
       LKRTCAudioSessionConfiguration.setWebRTC(configuration)
     }
-    if !audioPolicy.prefersBluetoothHFP {
-      try clearPreferredHFP(rtc)
+    if !policy.prefersBluetoothHFP {
+      try clearPreferredHFP(rtc, preferredInputID: &preferredInputID)
     } else if let input = session.availableInputs?.first(where: { $0.portType == .bluetoothHFP }),
       !session.currentRoute.inputs.contains(where: { $0.portType == .bluetoothHFP }),
       session.preferredInput?.uid != input.uid
     {
       try rtc.setPreferredInput(input)
-      preferredHFPInputID = input.uid
+      preferredInputID = input.uid
     }
   }
 
-  private func clearPreferredHFP(_ rtc: LKRTCAudioSession) throws {
-    if let uid = preferredHFPInputID, rtc.session.preferredInput?.uid == uid {
+  private nonisolated static func clearPreferredHFP(
+    _ rtc: LKRTCAudioSession, preferredInputID: inout String?
+  ) throws {
+    if let uid = preferredInputID, rtc.session.preferredInput?.uid == uid {
       // WebRTC's wrapper declares its argument nonnull. Clear through the
       // underlying session while holding the same WebRTC configuration lock.
       try rtc.session.setPreferredInput(nil)
     }
-    preferredHFPInputID = nil
+    preferredInputID = nil
+  }
+
+  private nonisolated static func deactivateAudio(preferredInputID: String?) {
+    var preferredInputID = preferredInputID
+    let rtc = LKRTCAudioSession.sharedInstance()
+    rtc.lockForConfiguration()
+    defer { rtc.unlockForConfiguration() }
+    try? clearPreferredHFP(rtc, preferredInputID: &preferredInputID)
+    try? rtc.setActive(false)
   }
 
   private func stopManagingAudio() {
@@ -529,11 +619,8 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
     audioInterrupted = false
     if ownsAudioActivation {
       ownsAudioActivation = false
-      let rtc = LKRTCAudioSession.sharedInstance()
-      rtc.lockForConfiguration()
-      try? clearPreferredHFP(rtc)
-      try? rtc.setActive(false)
-      rtc.unlockForConfiguration()
+      Self.deactivateAudio(preferredInputID: preferredHFPInputID)
+      preferredHFPInputID = nil
     }
     updateAudioRoute()
   }

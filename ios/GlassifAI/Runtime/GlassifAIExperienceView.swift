@@ -18,7 +18,6 @@ struct GlassifAIExperienceView: View {
     .undetermined
   let cameraControls: CameraControls
   @State private var cameraAccessDenied = false
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.scenePhase) private var scenePhase
 
   private var presentation: ConversationPresentation {
@@ -130,7 +129,7 @@ struct GlassifAIExperienceView: View {
           onInterrupt: { voice.stopSpeaking() }
         )
         .frame(maxWidth: 640)
-        .padding(.horizontal, 20)
+        .padding(.horizontal, voice.isActive ? 12 : 20)
         .padding(.vertical, 12)
         .frame(maxWidth: .infinity)
         .background(Color(uiColor: .systemBackground))
@@ -143,7 +142,6 @@ struct GlassifAIExperienceView: View {
         glassesImage: glassesImage, isLive: videoIsLive, status: videoStatus,
         detail: videoDetail, needsSystemSettings: needsSystemSettings)
     }
-    .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: voice.state)
     .sensoryFeedback(trigger: voice.state) { _, state in
       switch state {
       case .listening: .success

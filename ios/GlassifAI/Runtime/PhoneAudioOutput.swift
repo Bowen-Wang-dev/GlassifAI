@@ -2,7 +2,7 @@ enum PhoneAudioOutput: Hashable {
   case speaker, receiver
 }
 
-struct ConversationAudioPolicy {
+struct ConversationAudioPolicy: Equatable, Sendable {
   var source: CaptureSource = .iPhoneCamera
   var phoneOutput: PhoneAudioOutput = .speaker
 

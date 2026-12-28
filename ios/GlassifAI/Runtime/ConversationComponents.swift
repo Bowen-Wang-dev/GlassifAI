@@ -60,29 +60,31 @@ struct ConversationActions: View {
   var body: some View {
     NativeActionGroup {
       if presentation.isActive {
-        HStack(spacing: 8) {
-          if let phoneOutput { audioAction(phoneOutput) }
-          cameraAction
-          microphoneAction
-          interruptAction
-          endAction
+        GeometryReader { geometry in
+          let count: CGFloat = phoneOutput == nil ? 4 : 5
+          let slotWidth = geometry.size.width / count
+          // The native style adds to the label size. Keep the whole circle inside its slot.
+          let diameter = min(56, max(32, slotWidth - 16))
+          callControls(diameter: diameter, slotWidth: slotWidth)
+            .frame(width: geometry.size.width, height: geometry.size.height)
         }
+        .frame(height: 68)
         .controlSize(.small)
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
       } else if typeSize.isAccessibilitySize {
         VStack(spacing: 12) {
           callAction
-          cameraAction
+          cameraAction(diameter: 44)
         }
       } else {
         ViewThatFits(in: .horizontal) {
           HStack(spacing: 12) {
-            cameraAction
+            cameraAction(diameter: 44)
             callAction
           }
           VStack(spacing: 12) {
             callAction
-            cameraAction
+            cameraAction(diameter: 44)
           }
         }
       }
@@ -120,11 +122,23 @@ struct ConversationActions: View {
     }
   }
 
-  private var endAction: some View {
+  private func callControls(diameter: CGFloat, slotWidth: CGFloat) -> some View {
+    HStack(spacing: 0) {
+      if let phoneOutput {
+        audioAction(phoneOutput, diameter: diameter).frame(width: slotWidth)
+      }
+      cameraAction(diameter: diameter).frame(width: slotWidth)
+      microphoneAction(diameter: diameter).frame(width: slotWidth)
+      interruptAction(diameter: diameter).frame(width: slotWidth)
+      endAction(diameter: diameter).frame(width: slotWidth)
+    }
+    .font(.title3.weight(.semibold))
+  }
+
+  private func endAction(diameter: CGFloat) -> some View {
     Button(action: onCall) {
       Image(systemName: "phone.down.fill")
-        .font(.body.weight(.semibold))
-        .frame(width: 44, height: 44)
+        .frame(width: diameter, height: diameter)
     }
     .nativeActionStyle(prominent: true)
     .tint(.red)
@@ -132,7 +146,7 @@ struct ConversationActions: View {
     .accessibilityLabel(presentation.isConnecting ? "Cancel connection" : "End conversation")
   }
 
-  private func audioAction(_ selection: Binding<PhoneAudioOutput>) -> some View {
+  private func audioAction(_ selection: Binding<PhoneAudioOutput>, diameter: CGFloat) -> some View {
     Menu {
       Picker("Audio output", selection: selection) {
         Label("Speaker", systemImage: "speaker.wave.2").tag(PhoneAudioOutput.speaker)
@@ -140,8 +154,7 @@ struct ConversationActions: View {
       }
     } label: {
       Image(systemName: selection.wrappedValue == .speaker ? "speaker.wave.2.fill" : "ear")
-        .font(.body.weight(.semibold))
-        .frame(width: 44, height: 44)
+        .frame(width: diameter, height: diameter)
     }
     .menuStyle(.button)
     .menuIndicator(.hidden)
@@ -152,7 +165,7 @@ struct ConversationActions: View {
     .accessibilityValue(actualAudioOutput)
   }
 
-  private var cameraAction: some View {
+  private func cameraAction(diameter: CGFloat) -> some View {
     let title =
       camera.needsStopRetry
       ? "Retry stopping camera"
@@ -165,10 +178,9 @@ struct ConversationActions: View {
           ProgressView().controlSize(.regular)
         } else {
           Image(systemName: camera.state == .on ? "video.fill" : "video.slash")
-            .font(.body.weight(.semibold))
         }
       }
-      .frame(minWidth: 44, minHeight: 44)
+      .frame(width: diameter, height: diameter)
     }
     .nativeActionStyle()
     .buttonBorderShape(.circle)
@@ -176,15 +188,14 @@ struct ConversationActions: View {
     .accessibilityValue(cameraStatus)
   }
 
-  private var microphoneAction: some View {
+  private func microphoneAction(diameter: CGFloat) -> some View {
     Button(action: onMicrophone) {
       Label(
         presentation.isMicrophoneMuted ? "Unmute microphone" : "Mute microphone",
         systemImage: presentation.isMicrophoneMuted ? "mic.slash" : "mic.fill"
       )
       .labelStyle(.iconOnly)
-      .font(.body.weight(.semibold))
-      .frame(minWidth: 44, minHeight: 44)
+      .frame(width: diameter, height: diameter)
     }
     .nativeActionStyle()
     .buttonBorderShape(.circle)
@@ -192,12 +203,11 @@ struct ConversationActions: View {
     .accessibilityValue(presentation.isMicrophoneMuted ? "Muted" : "On")
   }
 
-  private var interruptAction: some View {
+  private func interruptAction(diameter: CGFloat) -> some View {
     Button(action: onInterrupt) {
       Label("Interrupt", systemImage: "hand.raised")
         .labelStyle(.iconOnly)
-        .font(.body.weight(.semibold))
-        .frame(minWidth: 44, minHeight: 44)
+        .frame(width: diameter, height: diameter)
     }
     .nativeActionStyle()
     .buttonBorderShape(.circle)
