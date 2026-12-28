@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import SwiftUI
 import UIKit
 
@@ -6,42 +7,142 @@ struct GlassifAIExperienceView: View {
   let captureSource: CaptureSource
   let glassesImage: UIImage?
   let glassesPlaceholder: (title: String, caption: String)
+  let glassesSDKAvailable: Bool
+  let glassesStatus: String
+  let glassesVideoIsLive: Bool
+  let glassesNeedSystemSettings: Bool
   @ObservedObject var voice: GlassifAIRealtimeSession
   @ObservedObject var camera: GlassifAICamera
+  @State private var auth = ChatGPTAuthSession.shared
   @State private var showSettings = false
+  @State private var showVideo = false
+  @State private var microphonePermission = ConversationPresentation.MicrophonePermission
+    .undetermined
+  @State private var audioRoute = AudioRoutePresentation(inputs: [], outputs: [])
+  @State private var cameraAccessDenied = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.scenePhase) private var scenePhase
 
-  private var caption: (role: String, text: String)? {
-    if !voice.assistantCaption.isEmpty { return ("GlassifAI", voice.assistantCaption) }
-    if !voice.userTranscript.isEmpty { return ("You", voice.userTranscript) }
-    return nil
+  private var presentation: ConversationPresentation {
+    let phase: ConversationPresentation.Phase
+    switch voice.state {
+    case .disconnected: phase = .ready
+    case .connecting: phase = .connecting
+    case .listening: phase = .listening
+    case .thinking: phase = .thinking
+    case .speaking: phase = .speaking
+    case .failed(let message): phase = .failed(message)
+    }
+    return .init(
+      phase: phase, isMicrophoneMuted: voice.isMicrophoneMuted,
+      microphonePermission: microphonePermission)
+  }
+
+  private var videoIsLive: Bool {
+    captureSource == .iPhoneCamera ? camera.isRunning : glassesVideoIsLive
+  }
+
+  private var videoStatus: String {
+    if captureSource == .glasses {
+      if !glassesSDKAvailable { return "Glasses unavailable" }
+      return videoIsLive ? "Live from glasses" : glassesPlaceholder.title
+    }
+    if cameraAccessDenied { return "Camera access needed" }
+    if camera.errorMessage != nil { return "Camera unavailable" }
+    return camera.isRunning ? "Live from iPhone" : "Camera starting"
+  }
+
+  private var videoDetail: String {
+    if captureSource == .glasses {
+      if !glassesSDKAvailable {
+        return
+          "Glasses support is unavailable on this device. Choose the iPhone camera in Settings."
+      }
+      return videoIsLive
+        ? "Your glasses camera is available for visual questions." : glassesPlaceholder.caption
+    }
+    return camera.errorMessage
+      ?? "The iPhone back camera supplies visual context for your questions."
+  }
+
+  private var needsSystemSettings: Bool {
+    captureSource == .iPhoneCamera ? cameraAccessDenied : glassesNeedSystemSettings
   }
 
   var body: some View {
-    ZStack {
-      Color.black.ignoresSafeArea()
-      cameraLayer
-      LinearGradient(
-        colors: [.black.opacity(0.52), .clear, .black.opacity(0.72)],
-        startPoint: .top,
-        endPoint: .bottom)
-        .ignoresSafeArea()
-        .allowsHitTesting(false)
-
-      VStack(spacing: 0) {
-        topBar
-        Spacer(minLength: 24)
-        conversationControls
+    NavigationStack {
+      ScrollView {
+        VStack(alignment: .leading, spacing: 28) {
+          ConversationSummary(presentation: presentation)
+          if microphonePermission == .denied {
+            VStack(alignment: .leading, spacing: 8) {
+              Label("Microphone access needed", systemImage: "mic.slash")
+                .font(.headline)
+              Text(
+                "Allow Microphone access for GlassifAI in iPhone Settings, then try the conversation again."
+              )
+              .foregroundStyle(.secondary)
+              OpenSystemSettingsButton()
+            }
+          }
+          if !voice.assistantCaption.isEmpty {
+            ConversationCaption(role: "GlassifAI", text: voice.assistantCaption)
+          } else if !voice.userTranscript.isEmpty {
+            ConversationCaption(role: "You", text: voice.userTranscript)
+          }
+          sessionStatus
+          videoPreviewButton
+          if !videoIsLive {
+            VStack(alignment: .leading, spacing: 8) {
+              Text(videoDetail).font(.subheadline).foregroundStyle(.secondary)
+              if needsSystemSettings { OpenSystemSettingsButton() }
+              Button("Review connection settings") { showSettings = true }
+                .frame(minHeight: 44)
+            }
+          }
+        }
+        .frame(maxWidth: 640)
+        .padding(20)
+        .frame(maxWidth: .infinity)
       }
-      .padding(.horizontal, 18)
-      .padding(.bottom, 12)
+      .navigationTitle("GlassifAI")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .topBarTrailing) {
+          Button("Settings", systemImage: "gearshape") { showSettings = true }
+            .frame(minWidth: 44, minHeight: 44)
+        }
+      }
+      .safeAreaInset(edge: .bottom, spacing: 0) {
+        ConversationActions(
+          presentation: presentation,
+          onCall: {
+            Task {
+              if voice.isActive {
+                await voice.stop()
+              } else {
+                await voice.start(prefersBluetoothHFP: captureSource == .glasses)
+              }
+            }
+          },
+          onMicrophone: { voice.toggleMicrophoneMuted() },
+          onInterrupt: { voice.stopSpeaking() }
+        )
+        .frame(maxWidth: 640)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity)
+        .background(Color(uiColor: .systemBackground))
+      }
     }
-    .preferredColorScheme(.dark)
-    .sheet(isPresented: $showSettings) {
-      SettingsView()
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
+    .sheet(isPresented: $showSettings) { SettingsView() }
+    .sheet(isPresented: $showVideo) {
+      VideoPreviewView(
+        source: captureSource, camera: camera,
+        glassesImage: glassesImage, isLive: videoIsLive, status: videoStatus,
+        detail: videoDetail, needsSystemSettings: needsSystemSettings)
     }
+    .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: voice.state)
     .sensoryFeedback(trigger: voice.state) { _, state in
       switch state {
       case .listening: .success
@@ -49,206 +150,80 @@ struct GlassifAIExperienceView: View {
       default: nil
       }
     }
-    .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
+    .onAppear {
+      UIApplication.shared.isIdleTimerDisabled = true
+      refreshDeviceStatus()
+    }
     .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
-  }
-
-  @ViewBuilder
-  private var cameraLayer: some View {
-    if captureSource == .iPhoneCamera {
-      GlassifAICameraPreview(session: camera.captureSession)
-        .ignoresSafeArea()
-    } else if let glassesImage {
-      Image(uiImage: glassesImage)
-        .resizable()
-        .scaledToFill()
-        .ignoresSafeArea()
-    } else {
-      Color.black
-        .ignoresSafeArea()
-        .overlay {
-          VStack(spacing: 18) {
-            Image(systemName: "eyeglasses")
-              .font(.system(size: 42, weight: .light))
-            VStack(spacing: 6) {
-              Text(glassesPlaceholder.title)
-                .font(.title3.bold())
-              Text(glassesPlaceholder.caption)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            }
-          }
-          .padding(.horizontal, 40)
-        }
+    .onChange(of: voice.state) { _, _ in refreshDeviceStatus() }
+    .onChange(of: camera.errorMessage) { _, _ in refreshDeviceStatus() }
+    .onChange(of: camera.isRunning) { _, _ in refreshDeviceStatus() }
+    .onChange(of: scenePhase) { _, phase in
+      if phase == .active { refreshDeviceStatus() }
+    }
+    .onReceive(
+      NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
+        .receive(on: RunLoop.main)
+    ) { _ in
+      refreshDeviceStatus()
     }
   }
 
-  private var topBar: some View {
-    HStack(spacing: 10) {
-      Text("GlassifAI")
-        .font(.headline)
-      Spacer()
-      Label(
-        captureSource == .glasses ? "Glasses" : "iPhone",
-        systemImage: captureSource == .glasses ? "eyeglasses" : "iphone")
-        .font(.subheadline.weight(.medium))
-        .padding(.horizontal, 12)
-        .frame(minHeight: 44)
-        .background(.thinMaterial, in: Capsule())
-        .accessibilityLabel(captureSource == .glasses ? "Camera source: glasses" : "Camera source: iPhone")
-      Button { showSettings = true } label: {
-        Image(systemName: "gearshape")
-          .frame(width: 44, height: 44)
-          .background(.thinMaterial, in: Circle())
-      }
-      .buttonStyle(.plain)
-      .accessibilityLabel("Open GlassifAI settings")
-    }
-    .padding(.top, 8)
-  }
-
-  private var conversationControls: some View {
-    VStack(spacing: 14) {
-      if let caption {
-        VStack(alignment: .leading, spacing: 6) {
-          Text(caption.role)
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(.secondary)
-          Text(caption.text)
-            .font(.body.weight(.medium))
-            .lineLimit(4)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(16)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .transition(.opacity)
-      } else if voice.state == .disconnected {
-        Text("Ask anything about what you see")
-          .font(.subheadline)
-          .foregroundStyle(.white.opacity(0.72))
-      }
-
-      HStack {
-        statusView
-          .frame(maxWidth: .infinity, alignment: .leading)
-
-        callButton
-
-        Group {
-          if voice.state == .speaking {
-            Button { voice.stopSpeaking() } label: {
-              Image(systemName: "hand.raised.fill")
-                .frame(width: 48, height: 48)
-                .background(.thinMaterial, in: Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Interrupt response")
-            .accessibilityHint("Stops the current response and keeps listening")
-          } else if voice.isActive {
-            Button { voice.toggleMicrophoneMuted() } label: {
-              Image(systemName: voice.isMicrophoneMuted ? "mic.fill" : "mic.slash.fill")
-                .frame(width: 48, height: 48)
-                .background(.thinMaterial, in: Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(voice.isMicrophoneMuted ? "Unmute microphone" : "Mute microphone")
-          } else {
-            Color.clear.frame(width: 48, height: 48)
-          }
-        }
-        .frame(maxWidth: .infinity, alignment: .trailing)
-      }
-    }
-    .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: voice.state)
-    .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: caption?.text)
-    .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: voice.isMicrophoneMuted)
-  }
-
-  private var statusView: some View {
-    HStack(spacing: 7) {
-      stateGlyph
-      Text(voice.isMicrophoneMuted ? "Mic muted" : voice.state.shortLabel)
-        .font(.footnote.weight(.medium))
-    }
-    .foregroundStyle(.white.opacity(0.86))
-    .accessibilityElement(children: .combine)
-    .accessibilityLabel(
-      voice.isMicrophoneMuted ? "GlassifAI status: microphone muted" : "GlassifAI status: \(voice.state.label)")
-  }
-
-  @ViewBuilder
-  private var stateGlyph: some View {
-    if voice.isMicrophoneMuted {
-      Image(systemName: "mic.slash.fill")
-    } else {
-      switch voice.state {
-    case .connecting:
-      ProgressView().controlSize(.small).tint(.white)
-    case .listening:
-      Image(systemName: "ear.fill")
-    case .thinking:
-      Image(systemName: "ellipsis")
-    case .speaking:
-      Image(systemName: "waveform")
-    case .failed:
-      Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
-    case .disconnected:
-      Image(systemName: "circle.fill").font(.system(size: 7))
-    }
+  private var sessionStatus: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      Text("Session").font(.headline).accessibilityAddTraits(.isHeader)
+      SessionStatusRow(
+        title: "ChatGPT", value: auth.isAuthenticated ? "Account connected" : "Not connected",
+        symbol: "bubble.left.and.bubble.right")
+      SessionStatusRow(title: "Glasses", value: glassesStatus, symbol: "eyeglasses")
+      SessionStatusRow(
+        title: "Microphone", value: presentation.microphoneStatus,
+        symbol: voice.isMicrophoneMuted ? "mic.slash" : "mic")
+      SessionStatusRow(title: "Audio input", value: audioRoute.input, symbol: "waveform")
+      SessionStatusRow(title: "Audio output", value: audioRoute.output, symbol: "speaker.wave.2")
+      SessionStatusRow(title: "Video", value: videoStatus, symbol: "video")
     }
   }
 
-  private var callButton: some View {
+  private var videoPreviewButton: some View {
     Button {
-      Task {
-        if voice.isActive { await voice.stop() }
-        else { await voice.start(prefersBluetoothHFP: captureSource == .glasses) }
-      }
+      showVideo = true
     } label: {
-      ZStack {
-        Circle()
-          .fill(voice.isActive ? Color.red : GlassifAITheme.accent)
-          .frame(width: 74, height: 74)
-          .shadow(color: .black.opacity(0.24), radius: 12, y: 6)
-        if voice.state == .connecting {
-          ProgressView().tint(.white)
-        } else {
-          Image(systemName: voice.isActive ? "phone.down.fill" : "waveform")
-            .font(.system(size: 25, weight: .semibold))
-            .foregroundStyle(.white)
+      HStack(spacing: 16) {
+        VideoFrameView(
+          source: captureSource, camera: camera,
+          glassesImage: glassesImage, isLive: videoIsLive
+        )
+        .frame(width: 88, height: 66)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        VStack(alignment: .leading, spacing: 4) {
+          Text("Video preview").font(.headline)
+          Text(captureSource.label).font(.subheadline).foregroundStyle(.secondary)
         }
+        Spacer(minLength: 0)
+        Image(systemName: "arrow.up.left.and.arrow.down.right").foregroundStyle(.secondary)
       }
-      .frame(width: 78, height: 78)
-      .contentShape(Circle())
+      .padding(.vertical, 4)
+      .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
-    .disabled(voice.state == .connecting)
-    .accessibilityLabel(voice.isActive ? "End conversation" : "Start conversation")
-    .accessibilityHint(voice.isActive ? "Ends ChatGPT voice" : "Starts a live ChatGPT voice conversation")
-  }
-}
-
-private extension GlassifAIRealtimeSession.State {
-  var label: String {
-    switch self {
-    case .disconnected: "Ready"
-    case .connecting: "Connecting securely"
-    case .listening: "Listening"
-    case .thinking: "Thinking"
-    case .speaking: "Speaking"
-    case .failed(let message): message
-    }
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel("Open video preview. \(videoStatus)")
+    .accessibilityHint("Expands the current camera view")
   }
 
-  var shortLabel: String {
-    switch self {
-    case .disconnected: "Ready"
-    case .connecting: "Connecting"
-    case .listening: "Listening"
-    case .thinking: "Thinking"
-    case .speaking: "Speaking"
-    case .failed: "Error"
+  /// Read-only presentation. Routing and permission requests remain with their
+  /// existing owners in the realtime and camera implementations.
+  private func refreshDeviceStatus() {
+    switch AVAudioApplication.shared.recordPermission {
+    case .granted: microphonePermission = .allowed
+    case .denied: microphonePermission = .denied
+    case .undetermined: microphonePermission = .undetermined
+    @unknown default: microphonePermission = .undetermined
     }
+    let route = AVAudioSession.sharedInstance().currentRoute
+    audioRoute = .init(inputs: route.inputs.map(\.portName), outputs: route.outputs.map(\.portName))
+    let cameraPermission = AVCaptureDevice.authorizationStatus(for: .video)
+    cameraAccessDenied = cameraPermission == .denied || cameraPermission == .restricted
   }
 }

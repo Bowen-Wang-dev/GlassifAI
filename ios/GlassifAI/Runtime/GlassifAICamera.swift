@@ -2,6 +2,7 @@ import AVFoundation
 import CoreImage
 import SwiftUI
 import UIKit
+import os
 
 @MainActor
 final class GlassifAICamera: NSObject, ObservableObject {
@@ -9,6 +10,7 @@ final class GlassifAICamera: NSObject, ObservableObject {
   @Published private(set) var errorMessage: String?
 
   let captureSession = AVCaptureSession()
+  let expandedPreview = ExpandedCameraPreview.Feed()
   var onVisionJPEG: ((Data) -> Void)?
 
   private let sessionQueue = DispatchQueue(label: "ai.glassifai.camera.session")
@@ -103,6 +105,7 @@ extension GlassifAICamera: AVCaptureVideoDataOutputSampleBufferDelegate {
     from connection: AVCaptureConnection
   ) {
     guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+    expandedPreview.enqueue(sampleBuffer)
     Task { @MainActor [weak self] in
       guard let self, Date().timeIntervalSince(self.lastVisionFrame) >= 1 else { return }
       self.lastVisionFrame = Date()
@@ -119,18 +122,88 @@ struct GlassifAICameraPreview: UIViewRepresentable {
 
   func makeUIView(context: Context) -> PreviewView {
     let view = PreviewView()
-    view.previewLayer.session = session
     view.previewLayer.videoGravity = .resizeAspectFill
     return view
   }
 
   func updateUIView(_ uiView: PreviewView, context: Context) {
-    uiView.previewLayer.session = session
+    if uiView.previewLayer.session !== session {
+      uiView.previewLayer.session = session
+    }
   }
 
   final class PreviewView: UIView {
     override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
     var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+  }
+}
+
+/// Draws from the camera's existing video data output so presenting the sheet
+/// never moves or interrupts the thumbnail's native preview layer.
+struct ExpandedCameraPreview: UIViewRepresentable {
+  let feed: Feed
+
+  func makeUIView(context: Context) -> PreviewView {
+    let view = PreviewView()
+    view.displayLayer.videoGravity = .resizeAspectFill
+    return view
+  }
+
+  func updateUIView(_ uiView: PreviewView, context: Context) {
+    uiView.setFeed(feed)
+  }
+
+  static func dismantleUIView(_ uiView: PreviewView, coordinator: ()) {
+    uiView.setFeed(nil)
+  }
+
+  final class PreviewView: UIView {
+    override class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
+    var displayLayer: AVSampleBufferDisplayLayer { layer as! AVSampleBufferDisplayLayer }
+    private var feed: Feed?
+
+    func setFeed(_ feed: Feed?) {
+      guard self.feed !== feed else { return }
+      let renderer = displayLayer.sampleBufferRenderer
+      self.feed?.disconnect(renderer)
+      self.feed = feed
+      feed?.connect(renderer)
+    }
+  }
+
+  final class Feed: Sendable {
+    private let renderer = OSAllocatedUnfairLock<AVSampleBufferVideoRenderer?>(initialState: nil)
+
+    func connect(_ videoRenderer: AVSampleBufferVideoRenderer) {
+      renderer.withLock { $0 = videoRenderer }
+    }
+
+    func disconnect(_ videoRenderer: AVSampleBufferVideoRenderer) {
+      renderer.withLock {
+        if $0 === videoRenderer { $0 = nil }
+      }
+    }
+
+    func enqueue(_ sampleBuffer: CMSampleBuffer) {
+      guard let videoRenderer = renderer.withLock({ $0 }) else { return }
+      if videoRenderer.requiresFlushToResumeDecoding {
+        videoRenderer.flush()
+      }
+      guard videoRenderer.isReadyForMoreMediaData else { return }
+      if let attachments = CMSampleBufferGetSampleAttachmentsArray(
+        sampleBuffer, createIfNecessary: true),
+        CFArrayGetCount(attachments) > 0,
+        let first = CFArrayGetValueAtIndex(attachments, 0)
+      {
+        let sampleAttachments = Unmanaged<CFMutableDictionary>.fromOpaque(first)
+          .takeUnretainedValue()
+        CFDictionarySetValue(
+          sampleAttachments,
+          Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+          Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+      }
+      videoRenderer.enqueue(sampleBuffer)
+    }
   }
 }
 

@@ -58,6 +58,13 @@ struct StreamSessionView: View {
           captureSource: captureSource,
           glassesImage: viewModel.currentVideoFrame,
           glassesPlaceholder: glassesPlaceholder,
+          glassesSDKAvailable: wearablesViewModel != nil,
+          glassesStatus: viewModel.hasActiveDevice
+            ? (viewModel.streamingStatus == .streaming ? "Connected" : "Available")
+            : (wearablesViewModel == nil ? "Unavailable on this device" : "Not connected"),
+          glassesVideoIsLive: viewModel.streamingStatus == .streaming &&
+            viewModel.currentVideoFrame != nil && viewModel.glassesIssue == nil,
+          glassesNeedSystemSettings: viewModel.glassesIssue == .localNetworkPermissionNeeded,
           voice: voice,
           camera: camera)
       }
