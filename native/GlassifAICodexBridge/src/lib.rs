@@ -136,6 +136,12 @@ fn spawn_sideband(
                         Some(SidebandCommand::Close) | None => break,
                     },
                     event = events.next_event() => match event {
+                        Ok(Some(RealtimeEvent::InputTranscriptDone(turn))) => {
+                            enqueue_sideband_event(json!({
+                                "type": "user_turn.completed",
+                                "transcript": turn.text,
+                            }).to_string());
+                        }
                         Ok(Some(RealtimeEvent::HandoffRequested(handoff))) => {
                             enqueue_sideband_event(json!({
                                 "type": "delegation.created",
@@ -206,7 +212,7 @@ fn bridge_call(access_token: &str, account_id: &str, sdp: &str) -> serde_json::V
         account_id: account_id.to_string(),
     });
     let config = RealtimeSessionConfig {
-        instructions: "You are GlassifAI, a concise and interruptible smart-glasses assistant. Never claim to see without current visual context. Whenever the user asks what they see, refers to an object, sign, screen, color, document, or scene, create a client delegation for current visual context, wait for the returned speakable context, then answer naturally.".to_string(),
+        instructions: "You are GlassifAI, a concise and interruptible smart-glasses assistant. Never claim to see without current visual context. Whenever the user asks what they see, refers to an object, sign, screen, color, document, or scene, create a client delegation for current visual context, wait for the returned speakable context, then answer naturally. For a direct camera or vision on/off command, create a client delegation with the exact user utterance as the input transcript. This includes Turn on the camera, Turn off the camera, Enable vision, Disable vision, 打开摄像头, 关闭摄像头, 开启视觉, and 关闭视觉. Wait for the client result before saying whether it succeeded. Report failures in the user’s language. Never delegate a discussion of camera controls as a device command.".to_string(),
         initial_items: Vec::new(),
         delegation_ack_filler: Some(true),
         model: Some("gpt-live-1-boulder-alpha".to_string()),

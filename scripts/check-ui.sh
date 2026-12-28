@@ -15,6 +15,9 @@ echo "PASS: Swift syntax parsed (no Apple SDK type checking or iOS build)."
 "$SWIFTC" -swift-version 5 -module-cache-path "$TASK_TEMP/module-cache" \
   ios/GlassifAI/Runtime/ConversationPresentation.swift \
   ios/GlassifAI/Settings/CaptureSource.swift \
+  ios/GlassifAI/Runtime/CameraControls.swift \
+  ios/GlassifAI/Runtime/PhoneAudioOutput.swift \
+  ios/GlassifAITests/CameraControlTests.swift \
   ios/GlassifAITests/ConversationPresentationTests.swift \
   scripts/validation/PresentationTestRunner.swift \
   -o "$TASK_TEMP/presentation-tests"

@@ -1,10 +1,8 @@
-/*
- * Copyright (c) Meta Platforms, Inc. and affiliates.
- * All rights reserved.
- *
- * This source code is licensed under the license found in the
- * LICENSE file in the root directory of this source tree.
- */
+// Copyright (c) Meta Platforms, Inc. and affiliates.
+// All rights reserved.
+//
+// This source code is licensed under the license found in the
+// LICENSE file in the root directory of this source tree.
 
 //
 // StreamSessionViewModel.swift
@@ -79,7 +77,12 @@ class StreamSessionViewModel: ObservableObject {
   // CPU-based CIContext for rendering decoded pixel buffers in background
   private let cpuCIContext = CIContext(options: [.useSoftwareRenderer: true])
   // VideoDecoder for decompressing HEVC/H.264 frames in background
-  private let videoDecoder = VideoDecoder()
+  private var videoDecoder = VideoDecoder()
+  private var captureID: UUID?
+  private var isCaptureCurrent: (() -> Bool)?
+  private var stoppingCamera: MWDATCamera.Camera?
+  var onCaptureFailure: ((UUID, String) -> Void)?
+  var onStreamPaused: ((Bool, UUID) -> Void)?
   private var backgroundFrameCount = 0
   private var bgDiagLogged = false
 
@@ -93,17 +96,22 @@ class StreamSessionViewModel: ObservableObject {
       // Monitor device availability
       deviceMonitorTask = Task { @MainActor [weak self] in
         for await device in selector.activeDeviceStream() {
-          self?.hasActiveDevice = device != nil
+          guard let self else { return }
+          self.hasActiveDevice = device != nil
+          if device == nil, let id = self.captureID {
+            self.onCaptureFailure?(
+              id, "The glasses disconnected. Reconnect them and turn the camera on again.")
+          }
         }
       }
     } else {
       self.deviceSelector = nil
     }
 
-    setupVideoDecoder()
   }
 
   deinit {
+    camera?.stop()
     deviceMonitorTask?.cancel()
     sessionTask?.cancel()
     deviceSession?.stop()
@@ -111,13 +119,15 @@ class StreamSessionViewModel: ObservableObject {
 
   /// Latest glasses view, compressed at most once per second for the
   /// memory-only GlassifAI vision bridge.
-  var onVisionJPEG: ((Data) -> Void)?
+  var onVisionJPEG: ((Data, UUID) -> Void)?
   private var lastVisionFrameAt = Date.distantPast
 
-  private func setupVideoDecoder() {
+  private func setupVideoDecoder(id: UUID) {
     videoDecoder.setFrameCallback { [weak self] decodedFrame in
       Task { @MainActor [weak self] in
-        guard let self else { return }
+        guard let self, self.captureID == id, self.isCaptureCurrent?() == true,
+          self.camera?.stream.state == .streaming
+        else { return }
         let pixelBuffer = decodedFrame.pixelBuffer
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
@@ -127,8 +137,9 @@ class StreamSessionViewModel: ObservableObject {
           let image = UIImage(cgImage: cgImage)
           self.emitVisionJPEG(image)
           if self.backgroundFrameCount <= 5 || self.backgroundFrameCount % 120 == 0 {
-            NSLog("[Stream] Background frame #%d decoded and forwarded (%dx%d)",
-                  self.backgroundFrameCount, width, height)
+            NSLog(
+              "[Stream] Background frame #%d decoded and forwarded (%dx%d)",
+              self.backgroundFrameCount, width, height)
           }
         }
       }
@@ -136,11 +147,12 @@ class StreamSessionViewModel: ObservableObject {
   }
 
   private func emitVisionJPEG(_ image: UIImage) {
-    guard Date().timeIntervalSince(lastVisionFrameAt) >= 1,
-          let jpeg = image.jpegData(compressionQuality: 0.58),
-          jpeg.count <= 1_500_000 else { return }
+    guard let id = captureID, Date().timeIntervalSince(lastVisionFrameAt) >= 1,
+      let jpeg = image.jpegData(compressionQuality: 0.58),
+      jpeg.count <= 1_500_000
+    else { return }
     lastVisionFrameAt = Date()
-    onVisionJPEG?(jpeg)
+    onVisionJPEG?(jpeg, id)
   }
 
   /// Use the selected resolution the next time the camera starts.
@@ -150,14 +162,19 @@ class StreamSessionViewModel: ObservableObject {
     NSLog("[Stream] Resolution changed to %@", resolutionLabel)
   }
 
-  private func attachListeners(to stream: MWDATCamera.Stream) {
+  private func attachListeners(to stream: MWDATCamera.Stream, id: UUID) {
     stateListenerToken = stream.statePublisher.listen { [weak self, weak stream] state in
       Task { @MainActor [weak self, weak stream] in
-        guard let self, let stream, self.camera?.stream === stream else { return }
-        if state == .stopped {
-          if stream.state == .stopped { self.endSession(reportingStop: true) }
-        } else {
-          self.updateStatusFromState(state)
+        guard let self, let stream, self.camera?.stream === stream,
+          self.captureID == id, self.isCaptureCurrent?() == true
+        else { return }
+        guard stream.state == state else { return }
+        self.updateStatusFromState(state)
+        self.onStreamPaused?(state != .streaming, id)
+        if state != .streaming { self.clearFrames() }
+        if state == .stopped, stream.state == .stopped {
+          self.onCaptureFailure?(id, self.failureMessage)
+          if self.onCaptureFailure == nil { self.stopSession() }
         }
       }
     }
@@ -165,10 +182,14 @@ class StreamSessionViewModel: ObservableObject {
     // Subscribe to video frames from the device camera
     // This callback fires whether the app is in the foreground or background,
     // enabling continuous streaming even when the screen is locked.
-    videoFrameListenerToken = stream.videoFramePublisher.listen { [weak self, weak stream] videoFrame in
+    videoFrameListenerToken = stream.videoFramePublisher.listen {
+      [weak self, weak stream] videoFrame in
       Task { @MainActor [weak self, weak stream] in
-        guard let self, let stream, self.camera?.stream === stream else { return }
+        guard let self, let stream, self.camera?.stream === stream,
+          self.captureID == id, self.isCaptureCurrent?() == true
+        else { return }
 
+        guard stream.state == .streaming else { return }
         let isInBackground = UIApplication.shared.applicationState == .background
 
         if !isInBackground {
@@ -196,8 +217,9 @@ class StreamSessionViewModel: ObservableObject {
               try self.videoDecoder.decode(sampleBuffer)
             } catch {
               if self.backgroundFrameCount <= 5 || self.backgroundFrameCount % 120 == 0 {
-                NSLog("[Stream] Background frame #%d decode error: %@",
-                      self.backgroundFrameCount, String(describing: error))
+                NSLog(
+                  "[Stream] Background frame #%d decode error: %@",
+                  self.backgroundFrameCount, String(describing: error))
               }
             }
           } else if let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
@@ -219,7 +241,9 @@ class StreamSessionViewModel: ObservableObject {
     // Subscribe to streaming errors
     errorListenerToken = stream.errorPublisher.listen { [weak self, weak stream] error in
       Task { @MainActor [weak self, weak stream] in
-        guard let self, let stream, self.camera?.stream === stream else { return }
+        guard let self, let stream, self.camera?.stream === stream,
+          self.captureID == id, self.isCaptureCurrent?() == true
+        else { return }
         // One voice: glasses-state conditions render as placeholder text on
         // the call screen, never as alert dialogs. Sleeping/absent glasses are
         // a plain wait; everything else maps to a typed issue.
@@ -235,13 +259,17 @@ class StreamSessionViewModel: ObservableObject {
         default:
           self.glassesIssue = .reconnecting
         }
+        self.onCaptureFailure?(id, self.failureMessage)
       }
     }
 
     // Subscribe to photo capture events
-    photoDataListenerToken = stream.photoDataPublisher.listen { [weak self, weak stream] photoData in
+    photoDataListenerToken = stream.photoDataPublisher.listen {
+      [weak self, weak stream] photoData in
       Task { @MainActor [weak self, weak stream] in
-        guard let self, let stream, self.camera?.stream === stream else { return }
+        guard let self, let stream, self.camera?.stream === stream,
+          self.captureID == id, self.isCaptureCurrent?() == true
+        else { return }
         guard let uiImage = UIImage(data: photoData.data) else { return }
         self.capturedPhoto = uiImage
         self.showPhotoPreview = true
@@ -262,12 +290,30 @@ class StreamSessionViewModel: ObservableObject {
 
   @Published var glassesIssue: GlassesIssue?
 
+  private var failureMessage: String {
+    switch glassesIssue {
+    case .sdkUnavailable: "Glasses support is unavailable on this device."
+    case .permissionNeeded: "Allow camera access in the Meta AI app and try again."
+    case .localNetworkPermissionNeeded: "Allow Local Network access in iPhone Settings."
+    case .glassesUpdateNeeded: "Check for glasses updates in the Meta AI app."
+    case .hingesClosed: "Open the glasses and try again."
+    case .reconnecting, nil:
+      "The glasses camera is unavailable. Make sure the glasses are connected and try again."
+    }
+  }
+
   func handleStartStreaming() async {
-    guard deviceSession == nil, permissionRequest == nil, !Task.isCancelled else { return }
+    if await startCapture(id: UUID(), isCurrent: { true }) != nil { stopSession() }
+  }
+
+  func startCapture(id: UUID, isCurrent: @escaping () -> Bool) async -> String? {
+    guard captureID == nil, stoppingCamera == nil, permissionRequest == nil else {
+      return "The glasses camera is busy. Try again."
+    }
     glassesIssue = nil
     guard let wearables else {
       glassesIssue = .sdkUnavailable
-      return
+      return failureMessage
     }
     let request = UUID()
     permissionRequest = request
@@ -277,24 +323,32 @@ class StreamSessionViewModel: ObservableObject {
 
     do {
       var status = try await wearables.checkPermissionStatus(.camera)
-      guard permissionRequest == request, !Task.isCancelled else { return }
+      guard permissionRequest == request, isCurrent(), !Task.isCancelled else { return nil }
       if status != .granted {
         status = try await wearables.requestPermission(.camera)
-        guard permissionRequest == request, !Task.isCancelled else { return }
+        guard permissionRequest == request, isCurrent(), !Task.isCancelled else { return nil }
       }
-      if status == .granted { startSession() }
-      else { glassesIssue = .permissionNeeded }
+      guard status == .granted else {
+        glassesIssue = .permissionNeeded
+        return failureMessage
+      }
     } catch {
-      guard permissionRequest == request, !Task.isCancelled else { return }
-      // Sleeping or out-of-range glasses are a wait state, not an error.
-      let text = String(describing: error).lowercased()
-      if text.contains("powered off") || text.contains("disconnected") || text.contains("no device") {
-        NSLog("[Stream] glasses unavailable, waiting: %@", String(describing: error))
-        glassesIssue = nil
-      } else {
-        glassesIssue = .reconnecting
-      }
+      guard permissionRequest == request, isCurrent(), !Task.isCancelled else { return nil }
+      return "Glasses camera permission could not be checked: \(error.localizedDescription)"
     }
+
+    captureID = id
+    isCaptureCurrent = isCurrent
+    setupVideoDecoder(id: id)
+    if deviceSession == nil { startSession() }
+    if let session = deviceSession, session.state == .started { startCamera(on: session) }
+    let deadline = ContinuousClock.now + .seconds(12)
+    while isCurrent(), captureID == id, ContinuousClock.now < deadline {
+      if camera?.stream.state == .streaming { return nil }
+      if deviceSession == nil || glassesIssue != nil { return failureMessage }
+      try? await Task.sleep(for: .milliseconds(50))
+    }
+    return isCurrent() ? failureMessage : nil
   }
 
   private func startSession() {
@@ -311,7 +365,8 @@ class StreamSessionViewModel: ObservableObject {
           case .started:
             self.startCamera(on: session)
           case .stopped:
-            self.endSession(reportingStop: true)
+            self.deviceSession = nil
+            if let id = self.captureID { self.onCaptureFailure?(id, self.failureMessage) }
             return
           case .idle, .starting, .paused, .stopping:
             continue
@@ -331,17 +386,17 @@ class StreamSessionViewModel: ObservableObject {
   }
 
   private func startCamera(on session: DeviceSession) {
-    guard camera == nil else { return }
+    guard camera == nil, let id = captureID, isCaptureCurrent?() == true else { return }
     let configuration = StreamConfiguration(
       videoCodec: .raw, resolution: selectedResolution, frameRate: 24)
     do {
       guard let camera = try session.addCamera(config: configuration) else {
         glassesIssue = .reconnecting
-        endSession(reportingStop: true)
+        onCaptureFailure?(id, failureMessage)
         return
       }
       self.camera = camera
-      attachListeners(to: camera.stream)
+      attachListeners(to: camera.stream, id: id)
       camera.stream.start()
     } catch {
       handleSessionError(error)
@@ -358,31 +413,67 @@ class StreamSessionViewModel: ObservableObject {
     default:
       glassesIssue = .reconnecting
     }
-    endSession(reportingStop: true)
+    if let id = captureID { onCaptureFailure?(id, failureMessage) }
+    deviceSession?.stop()
+    deviceSession = nil
   }
 
-  func stopSession() {
-    endSession(reportingStop: false)
+  private func clearFrames() {
+    currentVideoFrame = nil
+    capturedPhoto = nil
+    showPhotoPreview = false
+    hasReceivedFirstFrame = false
+    lastVisionFrameAt = .distantPast
+    backgroundFrameCount = 0
+    bgDiagLogged = false
   }
 
-  private func endSession(reportingStop: Bool) {
+  private func detachCamera() {
     permissionRequest = nil
-    sessionTask?.cancel()
-    sessionTask = nil
-    sessionErrorToken = nil
+    captureID = nil
+    isCaptureCurrent = nil
     stateListenerToken = nil
     videoFrameListenerToken = nil
     errorListenerToken = nil
     photoDataListenerToken = nil
-    camera?.stop()
-    camera = nil
+    if let camera {
+      stoppingCamera = camera
+      camera.stop()
+      self.camera = nil
+    }
+    cameraStreamState = nil
+    clearFrames()
+    videoDecoder.invalidateSession()
+    videoDecoder = VideoDecoder()
+  }
+
+  func stopCapture() async -> String? {
+    detachCamera()
+    guard let camera = stoppingCamera else {
+      streamingStatus = .stopped
+      return nil
+    }
+    let deadline = ContinuousClock.now + .seconds(6)
+    while camera.state != .stopped, ContinuousClock.now < deadline {
+      try? await Task.sleep(for: .milliseconds(50))
+    }
+    guard camera.state == .stopped else {
+      return "The glasses camera has not stopped. Try turning it off again."
+    }
+    stoppingCamera = nil
+    streamingStatus = .stopped
+    return nil
+  }
+
+  func stopSession() {
+    detachCamera()
+    sessionTask?.cancel()
+    sessionTask = nil
+    sessionErrorToken = nil
     deviceSession?.stop()
     deviceSession = nil
-    cameraStreamState = reportingStop ? .stopped : nil
-    currentVideoFrame = nil
-    hasReceivedFirstFrame = false
+    if stoppingCamera?.state == .stopped { stoppingCamera = nil }
     streamingStatus = .stopped
-    videoDecoder.invalidateSession()
   }
 
   func dismissError() {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 1 source membership, scope and added-file hygiene checks; no Apple build."""
+"""Phase 2 source membership, scope and added-file hygiene checks; no Apple build."""
 import argparse
 import json
 import plistlib
@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-BASE = "589612c136d6c623ea6e446904a2c4aaa24e5e10"
+BASE = "2f15061c02d42086be032a85be875dfa7851ce21"
 
 
 def git(*args):
@@ -120,28 +120,20 @@ def check_project():
 
 def check_scope(base, changed):
     allowed = {
-        "ios/GlassifAI/GlassifAIApp.swift",
+        "ios/GlassifAI/Runtime/CameraControls.swift",
+        "ios/GlassifAI/Runtime/GlassifAICamera.swift",
         "ios/GlassifAI/Runtime/GlassifAIExperienceView.swift",
-        "ios/GlassifAI/Runtime/GlassifAITheme.swift",
-        "ios/GlassifAI/Runtime/ChatGPTAccountView.swift",
-        "ios/GlassifAI/Runtime/ConversationComponents.swift",
-        "ios/GlassifAI/Runtime/ConversationPresentation.swift",
-        "ios/GlassifAI/Runtime/VideoPreviewView.swift",
-        "ios/GlassifAI/Settings/SettingsView.swift",
-        "ios/GlassifAI/Views/HomeScreenView.swift",
+        "ios/GlassifAI/Runtime/GlassifAIRealtimeSession.swift",
+        "ios/GlassifAI/Runtime/PhoneAudioOutput.swift",
         "ios/GlassifAI/Views/StreamSessionView.swift",
-        "ios/GlassifAITests/ConversationPresentationTests.swift",
+        "ios/GlassifAI/ViewModels/StreamSessionViewModel.swift",
+        "ios/GlassifAITests/CameraControlTests.swift",
+        "native/GlassifAICodexBridge/src/lib.rs",
         "scripts/check-ui.sh", "scripts/validation/check-project.py",
-        "scripts/validation/PresentationTestRunner.swift", "MACOS_HANDOFF.md",
+        "scripts/validation/PresentationTestRunner.swift", "MACOS_HANDOFF_PHASE2.md",
     }
-    assert set(changed) <= allowed, f"Phase 1 scope exceeded: {set(changed) - allowed}"
-    stream_path = "ios/GlassifAI/Views/StreamSessionView.swift"
-    original = git("show", f"{base}:{stream_path}").decode()
-    current = (ROOT / stream_path).read_text()
-    binding_start = current.index("          glassesSDKAvailable:")
-    binding_end = current.index("          voice: voice,", binding_start)
-    assert current[:binding_start] + current[binding_end:] == original, "Stream lifecycle or original bindings changed"
-    print("PASS: UI-only file allowlist and byte-for-byte unchanged StreamSessionView lifecycle. Core, configuration, dependencies, identity and registration callbacks unchanged.")
+    assert set(changed) <= allowed, f"Phase 2 scope exceeded: {set(changed) - allowed}"
+    print("PASS: Phase 2 file allowlist; project identity, signing, OAuth, pinned SDKs and Phase 1 handoff unchanged.")
 
 
 def check_hygiene(changed):
@@ -169,8 +161,7 @@ def main():
     args = parser.parse_args()
     changed = changed_files(args.base)
     if args.list_swift:
-        # The stream adapter retains original lifecycle formatting verbatim.
-        print("\n".join(p for p in changed if p.endswith(".swift") and not p.endswith("/StreamSessionView.swift")))
+        print("\n".join(p for p in changed if p.endswith(".swift")))
         return
     check_project()
     check_scope(args.base, changed)

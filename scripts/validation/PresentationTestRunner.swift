@@ -58,7 +58,49 @@ struct PresentationTestRunner {
           "testPersistedCameraSourceValuesStayCompatible",
           ConversationPresentationTests.testPersistedCameraSourceValuesStayCompatible
         ),
-      ])
+      ]),
+      testCase([
+        (
+          "testInitialSelectionAndForegroundDoNotStartCapture",
+          asyncTest(CameraControlTests.testInitialSelectionAndForegroundDoNotStartCapture)
+        ),
+        (
+          "testVoiceAndUIShareStateAndInvalidateFramesOnStop",
+          asyncTest(CameraControlTests.testVoiceAndUIShareStateAndInvalidateFramesOnStop)
+        ),
+        (
+          "testRapidChangesStopOldSourceBeforeStartingNewSource",
+          asyncTest(CameraControlTests.testRapidChangesStopOldSourceBeforeStartingNewSource)
+        ),
+        (
+          "testFailureDisconnectAndReconnectionRequireNewRequest",
+          asyncTest(CameraControlTests.testFailureDisconnectAndReconnectionRequireNewRequest)
+        ),
+        (
+          "testFailedStopBlocksSourceSwitchUntilOldCameraStops",
+          asyncTest(CameraControlTests.testFailedStopBlocksSourceSwitchUntilOldCameraStops)
+        ),
+        (
+          "testBackgroundDisablesPhoneAndDoesNotRestartOnReturn",
+          asyncTest(CameraControlTests.testBackgroundDisablesPhoneAndDoesNotRestartOnReturn)
+        ),
+        (
+          "testPausedGlassesInvalidateFramesAndCannotConfirmEnabled",
+          asyncTest(CameraControlTests.testPausedGlassesInvalidateFramesAndCannotConfirmEnabled)
+        ),
+        (
+          "testCameraCommandsRequireUnambiguousCompletedUserTurn",
+          CameraControlTests.testCameraCommandsRequireUnambiguousCompletedUserTurn
+        ),
+        (
+          "testVisionCacheFreshnessAndGeneration",
+          CameraControlTests.testVisionCacheFreshnessAndGeneration
+        ),
+        (
+          "testPhoneAudioDefaultAndGlassesPolicy",
+          CameraControlTests.testPhoneAudioDefaultAndGlassesPolicy
+        ),
+      ]),
     ])
   }
 }
