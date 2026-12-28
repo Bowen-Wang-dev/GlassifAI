@@ -76,14 +76,14 @@ struct GlassifAIExperienceView: View {
               Label("Microphone access needed", systemImage: "mic.slash")
                 .font(.headline)
               Text(
-                "Allow Microphone access for GlassifAI in iPhone Settings, then try the conversation again."
+                "Allow Microphone access for Iris in iPhone Settings, then try the conversation again."
               )
               .foregroundStyle(.secondary)
               OpenSystemSettingsButton()
             }
           }
           if !voice.assistantCaption.isEmpty {
-            ConversationCaption(role: "GlassifAI", text: voice.assistantCaption)
+            ConversationCaption(role: "Iris", text: voice.assistantCaption)
           } else if !voice.userTranscript.isEmpty {
             ConversationCaption(role: "You", text: voice.userTranscript)
           }
@@ -102,7 +102,7 @@ struct GlassifAIExperienceView: View {
         .padding(20)
         .frame(maxWidth: .infinity)
       }
-      .navigationTitle("GlassifAI")
+      .navigationTitle("Iris")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .topBarTrailing) {
@@ -115,6 +115,8 @@ struct GlassifAIExperienceView: View {
           presentation: presentation,
           camera: cameraControls,
           cameraStatus: videoStatus,
+          phoneOutput: captureSource == .iPhoneCamera ? phoneOutput : nil,
+          actualAudioOutput: voice.audioRoute.output,
           onCall: {
             Task {
               if voice.isActive {
@@ -172,16 +174,21 @@ struct GlassifAIExperienceView: View {
     VStack(alignment: .leading, spacing: 14) {
       Text("Session").font(.headline).accessibilityAddTraits(.isHeader)
       SessionStatusRow(
-        title: "ChatGPT", value: auth.isAuthenticated ? "Account connected" : "Not connected",
-        symbol: "bubble.left.and.bubble.right")
-      SessionStatusRow(title: "Glasses", value: glassesStatus, symbol: "eyeglasses")
+        title: "ChatGPT", value: auth.isAuthenticated ? "Account connected" : "Not connected"
+      ) {
+        ChatGPTGlyph()
+      }
+      SessionStatusRow(title: "Glasses", value: glassesStatus) {
+        Image(.irisGlasses)
+      }
       SessionStatusRow(
         title: "Microphone", value: presentation.microphoneStatus,
         symbol: voice.isMicrophoneMuted ? "mic.slash" : "mic")
-      SessionStatusRow(title: "Audio input", value: voice.audioRoute.input, symbol: "waveform")
-      SessionStatusRow(
-        title: "Audio output", value: voice.audioRoute.output, symbol: "speaker.wave.2")
-      if captureSource == .iPhoneCamera { audioOutputMenu }
+      if voice.isActive || captureSource == .glasses {
+        SessionStatusRow(title: "Audio input", value: voice.audioRoute.input, symbol: "waveform")
+        SessionStatusRow(
+          title: "Audio output", value: voice.audioRoute.output, symbol: "speaker.wave.2")
+      }
       if let message = voice.audioRouteMessage {
         Text(message).font(.subheadline).foregroundStyle(.secondary)
       }
@@ -190,22 +197,8 @@ struct GlassifAIExperienceView: View {
     }
   }
 
-  private var audioOutputMenu: some View {
-    Menu {
-      Picker(
-        "iPhone audio output",
-        selection: Binding(
-          get: { voice.phoneOutput }, set: { voice.selectPhoneOutput($0) }
-        )
-      ) {
-        Label("Speaker", systemImage: "speaker.wave.2").tag(PhoneAudioOutput.speaker)
-        Label("Receiver", systemImage: "ear").tag(PhoneAudioOutput.receiver)
-      }
-    } label: {
-      Label("iPhone audio output", systemImage: "speaker.wave.2")
-        .frame(minHeight: 44)
-    }
-    .accessibilityValue(voice.phoneOutput == .speaker ? "Prefer Speaker" : "Prefer Receiver")
+  private var phoneOutput: Binding<PhoneAudioOutput> {
+    Binding(get: { voice.phoneOutput }, set: { voice.selectPhoneOutput($0) })
   }
 
   private var videoPreviewButton: some View {

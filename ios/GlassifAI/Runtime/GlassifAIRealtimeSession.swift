@@ -54,6 +54,7 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
 
   func start() async {
     guard !isActive else { return }
+    audioPolicy.phoneOutput = .speaker
     let id = UUID()
     sessionID = id
     state = .connecting
@@ -351,7 +352,7 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
       "stream": true,
       "store": false,
       "instructions":
-        "You are GlassifAI visual perception. Answer only from the current image, briefly and concretely. "
+        "You are Iris visual perception. Answer only from the current image, briefly and concretely. "
         + "State uncertainty instead of guessing.",
       "reasoning": ["effort": "low", "summary": "auto"],
       "text": ["verbosity": "low"],
@@ -404,7 +405,7 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
   }
 
   func selectPhoneOutput(_ output: PhoneAudioOutput) {
-    guard audioPolicy.source == .iPhoneCamera else { return }
+    guard isActive, state != .connecting, audioPolicy.source == .iPhoneCamera else { return }
     if audioPolicy.phoneOutput != output { audioPolicy.phoneOutput = output }
     refreshAudioRoute()
   }

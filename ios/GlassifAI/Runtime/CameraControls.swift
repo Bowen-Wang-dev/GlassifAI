@@ -62,7 +62,7 @@ final class CameraControls {
 
   func request(_ enabled: Bool, failure: String? = nil) {
     if enabled, source == .iPhoneCamera, phoneInBackground {
-      request(false, failure: "Return to GlassifAI to turn on the iPhone camera.")
+      request(false, failure: "Return to Iris to turn on the iPhone camera.")
       return
     }
     if enabled == wantsCamera, failure == nil,

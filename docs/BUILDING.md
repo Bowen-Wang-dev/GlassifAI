@@ -1,4 +1,4 @@
-# Building GlassifAI
+# Building Iris
 
 The repository contains all source needed to reproduce the app, including the pinned Codex Rust workspace. It does not commit generated Rust targets, Xcode build output, signing identities, provisioning profiles, or the large generated XCFramework.
 
@@ -37,7 +37,7 @@ Generated bridge output is ignored by Git. Re-run the script after changing `nat
 
 ## 3. Configure signing
 
-Open `ios/GlassifAI.xcodeproj` and select your signing team. The checked-in project intentionally contains no `DEVELOPMENT_TEAM` value.
+Open `ios/Iris.xcodeproj` and select your signing team. The checked-in project intentionally contains no `DEVELOPMENT_TEAM` value.
 
 The default bundle identifier is:
 
@@ -53,8 +53,8 @@ Unsigned simulator build:
 
 ```bash
 DEVELOPER_DIR=/Applications/Xcode-beta.app/Contents/Developer \
-  xcodebuild -project ios/GlassifAI.xcodeproj \
-  -scheme GlassifAI \
+  xcodebuild -project ios/Iris.xcodeproj \
+  -scheme Iris \
   -destination 'generic/platform=iOS Simulator' \
   -configuration Debug \
   CODE_SIGNING_ALLOWED=NO build
@@ -64,8 +64,8 @@ Signed physical-device build after selecting a team:
 
 ```bash
 DEVELOPER_DIR=/Applications/Xcode-beta.app/Contents/Developer \
-  xcodebuild -project ios/GlassifAI.xcodeproj \
-  -scheme GlassifAI \
+  xcodebuild -project ios/Iris.xcodeproj \
+  -scheme Iris \
   -destination generic/platform=iOS \
   -configuration Debug \
   -allowProvisioningUpdates build
@@ -80,7 +80,7 @@ Find the built app in Xcode DerivedData, then install and launch it:
 ```bash
 xcrun devicectl device install app \
   --device <device-id> \
-  <DerivedData>/Build/Products/Debug-iphoneos/GlassifAI.app
+  <DerivedData>/Build/Products/Debug-iphoneos/Iris.app
 
 xcrun devicectl device process launch \
   --device <device-id> \
@@ -111,23 +111,23 @@ The flag changes display state only in `DEBUG`; it does not delete or replace th
 Run them on a concrete compatible simulator destination rather than the generic placeholder:
 
 ```bash
-xcodebuild -project ios/GlassifAI.xcodeproj \
-  -scheme GlassifAI \
+xcodebuild -project ios/Iris.xcodeproj \
+  -scheme Iris \
   -destination 'platform=iOS Simulator,id=<simulator-udid>' test
 ```
 
 The gesture transition rules are covered by a fast, pure state-interpreter test:
 
 ```bash
-xcodebuild -project ios/GlassifAI.xcodeproj \
-  -scheme GlassifAI \
+xcodebuild -project ios/Iris.xcodeproj \
+  -scheme Iris \
   -destination 'platform=iOS Simulator,id=<simulator-udid>' \
   -only-testing:GlassifAITests/GlassesGestureInterpreterTests test
 ```
 
 ### Physical glasses gesture check
 
-1. Pair and register the glasses, then select **Glasses** in GlassifAI.
+1. Pair and register the glasses, then select **Glasses** in Iris.
 2. Start a voice call from the iPhone.
 3. Confirm the glasses preview is live and the logs show `audio routed to Bluetooth HFP`.
 4. Tap the temple once. The app should show **Mic muted** and stop sending microphone audio.
@@ -167,4 +167,4 @@ Confirm the call is active, **Glasses** is the selected source, and the logs sho
 
 ### Glasses are selected but audio stays on iPhone
 
-Check whether `AVAudioSession.availableInputs` includes a Bluetooth HFP port. GlassifAI prefers HFP when the call starts; when no HFP input is available it deliberately falls back to the iPhone speaker. Reconnect the glasses before restarting the call.
+Check whether `AVAudioSession.availableInputs` includes a Bluetooth HFP port. Iris prefers HFP when the call starts; when no HFP input is available it deliberately falls back to the iPhone speaker. Reconnect the glasses before restarting the call.

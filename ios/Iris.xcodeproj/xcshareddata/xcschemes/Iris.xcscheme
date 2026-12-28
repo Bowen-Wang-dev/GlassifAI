@@ -16,9 +16,9 @@
             <BuildableReference
                BuildableIdentifier = "primary"
                BlueprintIdentifier = "8A8A8A8A8A8A8A8A8A8A8A8A"
-               BuildableName = "GlassifAI.app"
-               BlueprintName = "GlassifAI"
-               ReferencedContainer = "container:GlassifAI.xcodeproj">
+               BuildableName = "Iris.app"
+               BlueprintName = "Iris"
+               ReferencedContainer = "container:Iris.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
       </BuildActionEntries>
@@ -38,7 +38,7 @@
                BlueprintIdentifier = "E699CC942E8150670052C240"
                BuildableName = "GlassifAITests.xctest"
                BlueprintName = "GlassifAITests"
-               ReferencedContainer = "container:GlassifAI.xcodeproj">
+               ReferencedContainer = "container:Iris.xcodeproj">
             </BuildableReference>
          </TestableReference>
       </Testables>
@@ -58,9 +58,9 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "8A8A8A8A8A8A8A8A8A8A8A8A"
-            BuildableName = "GlassifAI.app"
-            BlueprintName = "GlassifAI"
-            ReferencedContainer = "container:GlassifAI.xcodeproj">
+            BuildableName = "Iris.app"
+            BlueprintName = "Iris"
+            ReferencedContainer = "container:Iris.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
    </LaunchAction>
@@ -75,9 +75,9 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "8A8A8A8A8A8A8A8A8A8A8A8A"
-            BuildableName = "GlassifAI.app"
-            BlueprintName = "GlassifAI"
-            ReferencedContainer = "container:GlassifAI.xcodeproj">
+            BuildableName = "Iris.app"
+            BlueprintName = "Iris"
+            ReferencedContainer = "container:Iris.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
    </ProfileAction>

@@ -50,6 +50,8 @@ struct ConversationActions: View {
   let presentation: ConversationPresentation
   let camera: CameraControls
   let cameraStatus: String
+  var phoneOutput: Binding<PhoneAudioOutput>? = nil
+  var actualAudioOutput = ""
   let onCall: () -> Void
   let onMicrophone: () -> Void
   let onInterrupt: () -> Void
@@ -58,16 +60,15 @@ struct ConversationActions: View {
   var body: some View {
     NativeActionGroup {
       if presentation.isActive {
-        VStack(spacing: 12) {
-          callAction
-          HStack(spacing: 12) {
-            cameraAction
-            if !presentation.isConnecting {
-              microphoneAction
-              if presentation.phase == .speaking { interruptAction }
-            }
-          }
+        HStack(spacing: 8) {
+          if let phoneOutput { audioAction(phoneOutput) }
+          cameraAction
+          microphoneAction
+          interruptAction
+          endAction
         }
+        .controlSize(.small)
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
       } else if typeSize.isAccessibilitySize {
         VStack(spacing: 12) {
           callAction
@@ -97,7 +98,7 @@ struct ConversationActions: View {
         } else {
           Label(
             presentation.primaryAction,
-            systemImage: presentation.isActive ? "phone.down.fill" : "waveform")
+            systemImage: "waveform")
         }
       }
       .multilineTextAlignment(.center)
@@ -105,12 +106,9 @@ struct ConversationActions: View {
       .frame(maxWidth: .infinity, minHeight: 44)
     }
     .nativeActionStyle(prominent: true)
-    .tint(presentation.isActive ? .red : GlassifAITheme.accent)
-    .disabled(presentation.isConnecting)
+    .tint(GlassifAITheme.accent)
     .accessibilityLabel(presentation.primaryAction)
-    .accessibilityHint(
-      presentation.isActive
-        ? "Ends ChatGPT voice" : "Starts a live ChatGPT voice conversation")
+    .accessibilityHint("Starts a live ChatGPT voice conversation")
   }
 
   private var accessibleSizeCallTitle: LocalizedStringKey {
@@ -120,6 +118,38 @@ struct ConversationActions: View {
     case .connecting: "Connecting"
     case .listening, .thinking, .speaking: "End call"
     }
+  }
+
+  private var endAction: some View {
+    Button(action: onCall) {
+      Image(systemName: "phone.down.fill")
+        .font(.body.weight(.semibold))
+        .frame(width: 44, height: 44)
+    }
+    .nativeActionStyle(prominent: true)
+    .tint(.red)
+    .buttonBorderShape(.circle)
+    .accessibilityLabel(presentation.isConnecting ? "Cancel connection" : "End conversation")
+  }
+
+  private func audioAction(_ selection: Binding<PhoneAudioOutput>) -> some View {
+    Menu {
+      Picker("Audio output", selection: selection) {
+        Label("Speaker", systemImage: "speaker.wave.2").tag(PhoneAudioOutput.speaker)
+        Label("Receiver", systemImage: "ear").tag(PhoneAudioOutput.receiver)
+      }
+    } label: {
+      Image(systemName: selection.wrappedValue == .speaker ? "speaker.wave.2.fill" : "ear")
+        .font(.body.weight(.semibold))
+        .frame(width: 44, height: 44)
+    }
+    .menuStyle(.button)
+    .menuIndicator(.hidden)
+    .nativeActionStyle()
+    .buttonBorderShape(.circle)
+    .disabled(presentation.isConnecting)
+    .accessibilityLabel("Audio output")
+    .accessibilityValue(actualAudioOutput)
   }
 
   private var cameraAction: some View {
@@ -158,6 +188,7 @@ struct ConversationActions: View {
     }
     .nativeActionStyle()
     .buttonBorderShape(.circle)
+    .disabled(presentation.isConnecting)
     .accessibilityValue(presentation.isMicrophoneMuted ? "Muted" : "On")
   }
 
@@ -170,6 +201,7 @@ struct ConversationActions: View {
     }
     .nativeActionStyle()
     .buttonBorderShape(.circle)
+    .disabled(presentation.phase != .speaking)
     .accessibilityHint("Stops the current response and keeps listening")
   }
 }
@@ -180,6 +212,7 @@ struct ConversationActions: View {
     var muted = false
     var permission = ConversationPresentation.MicrophonePermission.allowed
     @State private var camera = CameraControls()
+    @State private var phoneOutput = PhoneAudioOutput.speaker
 
     private var presentation: ConversationPresentation {
       .init(phase: phase, isMicrophoneMuted: muted, microphonePermission: permission)
@@ -194,16 +227,17 @@ struct ConversationActions: View {
               title: "Microphone", value: presentation.microphoneStatus, symbol: "mic")
             if phase == .speaking {
               ConversationCaption(
-                role: "GlassifAI",
+                role: "Iris",
                 text: "Here is what I can see. You can ask a follow-up question at any time.")
             }
           }.padding(20)
         }
-        .navigationTitle("GlassifAI")
+        .navigationTitle("Iris")
         .navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .bottom) {
           ConversationActions(
             presentation: presentation, camera: camera, cameraStatus: "Camera off",
+            phoneOutput: $phoneOutput, actualAudioOutput: "Speaker",
             onCall: {}, onMicrophone: {}, onInterrupt: {}
           )
           .padding().background(Color(uiColor: .systemBackground))

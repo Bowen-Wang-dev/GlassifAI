@@ -9,11 +9,11 @@ struct GlassifAIMark: View {
   let size: CGFloat
 
   var body: some View {
-    Image(systemName: "eyeglasses")
+    Image(.irisGlasses)
       .resizable()
       .scaledToFit()
       .foregroundStyle(.tint)
-      .frame(width: size, height: size * 0.52)
+      .frame(width: size, height: size * 0.36)
       .accessibilityHidden(true)
   }
 }
@@ -63,17 +63,47 @@ struct NativeActionGroup<Content: View>: View {
   }
 }
 
-struct SessionStatusRow: View {
+struct ChatGPTGlyph: View {
+  @ScaledMetric(relativeTo: .body) private var size = 19.0
+
+  var body: some View {
+    Image(.irisRobot)
+      .resizable()
+      .scaledToFit()
+      .frame(width: size, height: size)
+      .accessibilityHidden(true)
+  }
+}
+
+struct SessionStatusRow<Icon: View>: View {
   let title: String
   let value: String
-  let symbol: String
+  let icon: Icon
   @Environment(\.dynamicTypeSize) private var typeSize
+
+  init(title: String, value: String, symbol: String) where Icon == Image {
+    self.init(title: title, value: value) { Image(systemName: symbol) }
+  }
+
+  init(title: String, value: String, @ViewBuilder icon: () -> Icon) {
+    self.title = title
+    self.value = value
+    self.icon = icon()
+  }
+
+  private var label: some View {
+    Label {
+      Text(title)
+    } icon: {
+      icon
+    }
+  }
 
   var body: some View {
     Group {
       if typeSize.isAccessibilitySize {
         VStack(alignment: .leading, spacing: 4) {
-          Label(title, systemImage: symbol)
+          label
           Text(value).foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -83,7 +113,7 @@ struct SessionStatusRow: View {
             .foregroundStyle(.secondary)
             .multilineTextAlignment(.trailing)
         } label: {
-          Label(title, systemImage: symbol)
+          label
         }
       }
     }

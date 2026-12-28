@@ -91,7 +91,7 @@ struct VideoPreviewView: View {
     VideoPreviewView(
       source: .iPhoneCamera, camera: nil, glassesImage: nil, isLive: false,
       status: "Camera access needed",
-      detail: "Allow Camera access for GlassifAI in iPhone Settings.",
+      detail: "Allow Camera access for Iris in iPhone Settings.",
       needsSystemSettings: true
     ).preferredColorScheme(.dark)
   }

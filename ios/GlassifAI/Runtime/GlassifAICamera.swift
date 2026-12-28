@@ -24,7 +24,7 @@ final class GlassifAICamera: NSObject, ObservableObject {
     let authorized = await requestPermission()
     guard isCurrent() else { return nil }
     guard authorized else {
-      return "Allow Camera access for GlassifAI in iPhone Settings."
+      return "Allow Camera access for Iris in iPhone Settings."
     }
     do {
       try await configureIfNeeded()

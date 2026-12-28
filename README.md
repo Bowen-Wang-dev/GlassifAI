@@ -1,6 +1,6 @@
-<p align="center">
-  <img src="assets/glassifai-social.png" alt="GlassifAI — Your world. Understood." width="100%" />
-</p>
+# Iris
+
+<img src="ios/GlassifAI/Assets.xcassets/AppIcon.appiconset/Iris-AppIcon.png" alt="Iris app icon" width="96" />
 
 <p align="center">
   <a href="https://github.com/iannellomarco/GlassifAI/stargazers"><img src="https://img.shields.io/github/stars/iannellomarco/GlassifAI?style=for-the-badge&color=7c5cff" alt="GitHub stars" /></a>
@@ -11,7 +11,7 @@
 
 <p align="center"><strong>Live ChatGPT voice and visual understanding for iPhone and Meta glasses.</strong></p>
 
-GlassifAI sees through your iPhone or Ray-Ban Meta camera, listens through a native low-latency voice session, and answers using your existing ChatGPT plan. The complete runtime lives on the iPhone: no Mac companion, hosted gateway, shared account, or OpenAI API key.
+Iris uses your iPhone or Ray-Ban Meta camera, listens through a native low-latency voice session, and answers using your existing ChatGPT plan. The complete runtime lives on the iPhone: no Mac companion, hosted gateway, shared account, or OpenAI API key.
 
 <p align="center">
   <img src="assets/screenshots/onboarding.jpg" alt="GlassifAI ChatGPT privacy and onboarding screen" width="300" />
@@ -34,7 +34,7 @@ GlassifAI sees through your iPhone or Ray-Ban Meta camera, listens through a nat
 ┌────────────────────────────── iPhone ──────────────────────────────┐
 │                                                                    │
 │  iPhone camera ─┐                     ┌─ ChatGPT live voice         │
-│                  ├─ GlassifAI ─ WebRTC ┤                            │
+│                  ├─ Iris ─ WebRTC ┤                            │
 │  Meta glasses ──┘       │             └─ authenticated sideband    │
 │                          │                         │                 │
 │                          └─ memory-only JPEG ─ Codex Responses      │
@@ -73,21 +73,21 @@ DEVELOPER_DIR=/Applications/Xcode-beta.app/Contents/Developer \
 
 # Build the signed iPhone app.
 DEVELOPER_DIR=/Applications/Xcode-beta.app/Contents/Developer \
-  xcodebuild -project ios/GlassifAI.xcodeproj \
-  -scheme GlassifAI \
+  xcodebuild -project ios/Iris.xcodeproj \
+  -scheme Iris \
   -destination generic/platform=iOS \
   -configuration Debug \
   -allowProvisioningUpdates build
 ```
 
-Open `ios/GlassifAI.xcodeproj` to select your signing team and run from Xcode. The bundle identifier is `com.marcoiannello.GlassifAI`; change it if your signing account requires a unique identifier.
+Open `ios/Iris.xcodeproj` to select your signing team and run from Xcode. The bundle identifier is `com.marcoiannello.GlassifAI`; change it if your signing account requires a unique identifier.
 
 ## First run
 
 1. Tap **Continue with ChatGPT**.
 2. Complete OpenAI’s device-code verification in the browser.
 3. Choose **iPhone** or **Glasses** as the vision source.
-4. Tap the waveform once to start the call. With **Glasses** selected, GlassifAI prefers their Bluetooth HFP microphone and speaker.
+4. Tap the waveform once to start the call. With **Glasses** selected, Iris prefers their Bluetooth HFP microphone and speaker.
 5. During the call, tap the glasses temple to mute/unmute the microphone. Long-pressing, taking off, or folding the glasses ends the call.
 6. Ask “What am I looking at?” or “Cosa sto guardando?”
 
@@ -108,10 +108,10 @@ The repository intentionally excludes the original VisionClaw gateway, Android e
 ## Security
 
 - OAuth credentials are stored with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`.
-- Tokens and camera images are never written to GlassifAI logs.
+- Tokens and camera images are never written to Iris logs.
 - Visual frames are bounded JPEGs held in memory and sent only for visual questions.
 - Disconnecting removes the local ChatGPT session.
-- There is no TLS bypass, credential pooling, analytics SDK, or GlassifAI-controlled backend.
+- There is no TLS bypass, credential pooling, analytics SDK, or Iris-controlled backend.
 
 ## Important compatibility note
 
