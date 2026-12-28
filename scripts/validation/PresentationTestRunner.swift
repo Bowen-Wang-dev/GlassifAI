@@ -1,0 +1,64 @@
+import XCTest
+
+/// Linux entry point for the same XCTest cases included by the Xcode test target.
+@main
+struct PresentationTestRunner {
+  static func main() {
+    XCTMain([
+      testCase([
+        (
+          "testReadyDoesNotClaimAnActiveMicrophone",
+          ConversationPresentationTests.testReadyDoesNotClaimAnActiveMicrophone
+        ),
+        (
+          "testConnectingIsActiveButDoesNotClaimListening",
+          ConversationPresentationTests.testConnectingIsActiveButDoesNotClaimListening
+        ),
+        (
+          "testListeningDistinguishesMutedMicrophone",
+          ConversationPresentationTests.testListeningDistinguishesMutedMicrophone
+        ),
+        (
+          "testMutedMicrophoneDoesNotHideAssistantSpeaking",
+          ConversationPresentationTests.testMutedMicrophoneDoesNotHideAssistantSpeaking
+        ),
+        (
+          "testThinkingIsActiveAndMayBeEnded",
+          ConversationPresentationTests.testThinkingIsActiveAndMayBeEnded
+        ),
+        (
+          "testFailureRetainsRecoveryDetailEvenIfPreviouslyMuted",
+          ConversationPresentationTests.testFailureRetainsRecoveryDetailEvenIfPreviouslyMuted
+        ),
+        (
+          "testPermissionDenialTakesPrecedenceOverActiveState",
+          ConversationPresentationTests.testPermissionDenialTakesPrecedenceOverActiveState
+        ),
+        (
+          "testUndeterminedPermissionDoesNotClaimAccess",
+          ConversationPresentationTests.testUndeterminedPermissionDoesNotClaimAccess
+        ),
+        (
+          "testDisconnectedStateIgnoresPreviousMuteForHeadline",
+          ConversationPresentationTests.testDisconnectedStateIgnoresPreviousMuteForHeadline
+        ),
+        (
+          "testMissingAudioRouteDoesNotInventBluetoothConnection",
+          ConversationPresentationTests.testMissingAudioRouteDoesNotInventBluetoothConnection
+        ),
+        (
+          "testAudioInputAndOutputRemainIndependent",
+          ConversationPresentationTests.testAudioInputAndOutputRemainIndependent
+        ),
+        (
+          "testMultipleAudioPortsRemainVisible",
+          ConversationPresentationTests.testMultipleAudioPortsRemainVisible
+        ),
+        (
+          "testPersistedCameraSourceValuesStayCompatible",
+          ConversationPresentationTests.testPersistedCameraSourceValuesStayCompatible
+        ),
+      ])
+    ])
+  }
+}
