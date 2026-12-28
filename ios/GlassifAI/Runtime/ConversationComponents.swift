@@ -56,40 +56,66 @@ struct ConversationActions: View {
   let onMicrophone: () -> Void
   let onInterrupt: () -> Void
   @Environment(\.dynamicTypeSize) private var typeSize
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var showsInCallActions = false
 
   var body: some View {
-    NativeActionGroup {
-      if presentation.isActive {
-        GeometryReader { geometry in
-          let count: CGFloat = phoneOutput == nil ? 4 : 5
-          let slotWidth = geometry.size.width / count
-          // The native style adds to the label size. Keep the whole circle inside its slot.
-          let diameter = min(56, max(32, slotWidth - 16))
-          callControls(diameter: diameter, slotWidth: slotWidth)
-            .frame(width: geometry.size.width, height: geometry.size.height)
+    ZStack(alignment: .bottom) {
+      NativeActionGroup {
+        readyActions.padding(.horizontal, 20)
+      }
+      .opacity(showsInCallActions ? 0 : 1)
+      .allowsHitTesting(!presentation.isActive)
+      .accessibilityHidden(presentation.isActive)
+
+      NativeActionGroup {
+        inCallActions
+      }
+      .opacity(showsInCallActions ? 1 : 0)
+      .allowsHitTesting(presentation.isActive)
+      .accessibilityHidden(!presentation.isActive)
+    }
+    .onChange(of: presentation.isActive, initial: true) { previous, active in
+      let animation = reduceMotion || previous == active ? nil : Animation.easeInOut(duration: 0.2)
+      withAnimation(animation) { showsInCallActions = active }
+    }
+    .frame(height: presentation.isActive ? 68 : nil, alignment: .bottom)
+    .controlSize(.large)
+  }
+
+  private var inCallActions: some View {
+    GeometryReader { geometry in
+      let count: CGFloat = phoneOutput == nil ? 4 : 5
+      let slotWidth = geometry.size.width / count
+      // The native style adds to the label size. Keep the whole circle inside its slot.
+      let diameter = min(56, max(32, slotWidth - 16))
+      callControls(diameter: diameter, slotWidth: slotWidth)
+        .frame(width: geometry.size.width, height: geometry.size.height)
+    }
+    .frame(height: 68)
+    .padding(.horizontal, 12)
+    .controlSize(.small)
+    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+  }
+
+  @ViewBuilder private var readyActions: some View {
+    if typeSize.isAccessibilitySize {
+      VStack(spacing: 12) {
+        callAction
+        cameraAction(diameter: 44)
+      }
+    } else {
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 12) {
+          cameraAction(diameter: 44)
+          callAction
         }
-        .frame(height: 68)
-        .controlSize(.small)
-        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-      } else if typeSize.isAccessibilitySize {
         VStack(spacing: 12) {
           callAction
           cameraAction(diameter: 44)
         }
-      } else {
-        ViewThatFits(in: .horizontal) {
-          HStack(spacing: 12) {
-            cameraAction(diameter: 44)
-            callAction
-          }
-          VStack(spacing: 12) {
-            callAction
-            cameraAction(diameter: 44)
-          }
-        }
       }
     }
-    .controlSize(.large)
   }
 
   private var callAction: some View {
@@ -99,7 +125,7 @@ struct ConversationActions: View {
           Text(accessibleSizeCallTitle)
         } else {
           Label(
-            presentation.primaryAction,
+            readyCallTitle,
             systemImage: "waveform")
         }
       }
@@ -109,17 +135,18 @@ struct ConversationActions: View {
     }
     .nativeActionStyle(prominent: true)
     .tint(GlassifAITheme.accent)
-    .accessibilityLabel(presentation.primaryAction)
+    .accessibilityLabel(readyCallTitle)
     .accessibilityHint("Starts a live ChatGPT voice conversation")
   }
 
+  private var readyCallTitle: String {
+    if case .failed = presentation.phase { return presentation.primaryAction }
+    return "Start conversation"
+  }
+
   private var accessibleSizeCallTitle: LocalizedStringKey {
-    switch presentation.phase {
-    case .ready: "Start call"
-    case .failed: "Retry call"
-    case .connecting: "Connecting"
-    case .listening, .thinking, .speaking: "End call"
-    }
+    if case .failed = presentation.phase { return "Retry call" }
+    return "Start call"
   }
 
   private func callControls(diameter: CGFloat, slotWidth: CGFloat) -> some View {
@@ -250,7 +277,7 @@ struct ConversationActions: View {
             phoneOutput: $phoneOutput, actualAudioOutput: "Speaker",
             onCall: {}, onMicrophone: {}, onInterrupt: {}
           )
-          .padding().background(Color(uiColor: .systemBackground))
+          .padding(.vertical, 12).background(Color(uiColor: .systemBackground))
         }
       }
     }

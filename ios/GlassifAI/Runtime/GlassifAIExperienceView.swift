@@ -129,7 +129,6 @@ struct GlassifAIExperienceView: View {
           onInterrupt: { voice.stopSpeaking() }
         )
         .frame(maxWidth: 640)
-        .padding(.horizontal, voice.isActive ? 12 : 20)
         .padding(.vertical, 12)
         .frame(maxWidth: .infinity)
         .background(Color(uiColor: .systemBackground))
