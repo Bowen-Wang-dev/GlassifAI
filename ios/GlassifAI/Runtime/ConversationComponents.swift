@@ -48,57 +48,198 @@ struct ConversationCaption: View {
 
 struct ConversationActions: View {
   let presentation: ConversationPresentation
+  let camera: CameraControls
+  let cameraStatus: String
+  var phoneOutput: Binding<PhoneAudioOutput>? = nil
+  var actualAudioOutput = ""
   let onCall: () -> Void
   let onMicrophone: () -> Void
   let onInterrupt: () -> Void
+  @Environment(\.dynamicTypeSize) private var typeSize
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var showsInCallActions = false
 
   var body: some View {
-    NativeActionGroup {
-      VStack(spacing: 12) {
-        Button(action: onCall) {
-          Label(
-            presentation.primaryAction,
-            systemImage: presentation.isActive ? "phone.down.fill" : "waveform"
-          )
-          .frame(maxWidth: .infinity, minHeight: 44)
-        }
-        .nativeActionStyle(prominent: true)
-        .tint(presentation.isActive ? .red : GlassifAITheme.accent)
-        .disabled(presentation.isConnecting)
-        .accessibilityHint(
-          presentation.isActive
-            ? "Ends ChatGPT voice" : "Starts a live ChatGPT voice conversation")
-
-        if presentation.isActive && !presentation.isConnecting {
-          ViewThatFits(in: .horizontal) {
-            HStack(spacing: 12) { secondaryActions }
-            VStack(spacing: 12) { secondaryActions }
-          }
-        }
+    ZStack(alignment: .bottom) {
+      NativeActionGroup {
+        readyActions.padding(.horizontal, 20)
       }
+      .opacity(showsInCallActions ? 0 : 1)
+      .allowsHitTesting(!presentation.isActive)
+      .accessibilityHidden(presentation.isActive)
+
+      NativeActionGroup {
+        inCallActions
+      }
+      .opacity(showsInCallActions ? 1 : 0)
+      .allowsHitTesting(presentation.isActive)
+      .accessibilityHidden(!presentation.isActive)
     }
+    .onChange(of: presentation.isActive, initial: true) { previous, active in
+      let animation = reduceMotion || previous == active ? nil : Animation.easeInOut(duration: 0.2)
+      withAnimation(animation) { showsInCallActions = active }
+    }
+    .frame(height: presentation.isActive ? 68 : nil, alignment: .bottom)
     .controlSize(.large)
   }
 
-  @ViewBuilder private var secondaryActions: some View {
-    Button(action: onMicrophone) {
-      Label(
-        presentation.isMicrophoneMuted ? "Unmute" : "Mute",
-        systemImage: presentation.isMicrophoneMuted ? "mic.fill" : "mic.slash.fill"
-      )
+  private var inCallActions: some View {
+    GeometryReader { geometry in
+      let count: CGFloat = phoneOutput == nil ? 4 : 5
+      let slotWidth = geometry.size.width / count
+      // The native style adds to the label size. Keep the whole circle inside its slot.
+      let diameter = min(56, max(32, slotWidth - 16))
+      callControls(diameter: diameter, slotWidth: slotWidth)
+        .frame(width: geometry.size.width, height: geometry.size.height)
+    }
+    .frame(height: 68)
+    .padding(.horizontal, 12)
+    .controlSize(.small)
+    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+  }
+
+  @ViewBuilder private var readyActions: some View {
+    if typeSize.isAccessibilitySize {
+      VStack(spacing: 12) {
+        callAction
+        cameraAction(diameter: 44)
+      }
+    } else {
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 12) {
+          cameraAction(diameter: 44)
+          callAction
+        }
+        VStack(spacing: 12) {
+          callAction
+          cameraAction(diameter: 44)
+        }
+      }
+    }
+  }
+
+  private var callAction: some View {
+    Button(action: onCall) {
+      Group {
+        if typeSize.isAccessibilitySize {
+          Text(accessibleSizeCallTitle)
+        } else {
+          Label(
+            readyCallTitle,
+            systemImage: "waveform")
+        }
+      }
+      .multilineTextAlignment(.center)
+      .fixedSize(horizontal: false, vertical: true)
       .frame(maxWidth: .infinity, minHeight: 44)
     }
-    .nativeActionStyle()
-    .accessibilityLabel(presentation.isMicrophoneMuted ? "Unmute microphone" : "Mute microphone")
+    .nativeActionStyle(prominent: true)
+    .tint(GlassifAITheme.accent)
+    .accessibilityLabel(readyCallTitle)
+    .accessibilityHint("Starts a live ChatGPT voice conversation")
+  }
 
-    if presentation.phase == .speaking {
-      Button(action: onInterrupt) {
-        Label("Interrupt", systemImage: "hand.raised")
-          .frame(maxWidth: .infinity, minHeight: 44)
+  private var readyCallTitle: String {
+    if case .failed = presentation.phase { return presentation.primaryAction }
+    return "Start conversation"
+  }
+
+  private var accessibleSizeCallTitle: LocalizedStringKey {
+    if case .failed = presentation.phase { return "Retry call" }
+    return "Start call"
+  }
+
+  private func callControls(diameter: CGFloat, slotWidth: CGFloat) -> some View {
+    HStack(spacing: 0) {
+      if let phoneOutput {
+        audioAction(phoneOutput, diameter: diameter).frame(width: slotWidth)
       }
-      .nativeActionStyle()
-      .accessibilityHint("Stops the current response and keeps listening")
+      cameraAction(diameter: diameter).frame(width: slotWidth)
+      microphoneAction(diameter: diameter).frame(width: slotWidth)
+      interruptAction(diameter: diameter).frame(width: slotWidth)
+      endAction(diameter: diameter).frame(width: slotWidth)
     }
+    .font(.title3.weight(.semibold))
+  }
+
+  private func endAction(diameter: CGFloat) -> some View {
+    Button(action: onCall) {
+      Image(systemName: "phone.down.fill")
+        .frame(width: diameter, height: diameter)
+    }
+    .nativeActionStyle(prominent: true)
+    .tint(.red)
+    .buttonBorderShape(.circle)
+    .accessibilityLabel(presentation.isConnecting ? "Cancel connection" : "End conversation")
+  }
+
+  private func audioAction(_ selection: Binding<PhoneAudioOutput>, diameter: CGFloat) -> some View {
+    Menu {
+      Picker("Audio output", selection: selection) {
+        Label("Speaker", systemImage: "speaker.wave.2").tag(PhoneAudioOutput.speaker)
+        Label("Receiver", systemImage: "ear").tag(PhoneAudioOutput.receiver)
+      }
+    } label: {
+      Image(systemName: selection.wrappedValue == .speaker ? "speaker.wave.2.fill" : "ear")
+        .frame(width: diameter, height: diameter)
+    }
+    .menuStyle(.button)
+    .menuIndicator(.hidden)
+    .nativeActionStyle()
+    .buttonBorderShape(.circle)
+    .disabled(presentation.isConnecting)
+    .accessibilityLabel("Audio output")
+    .accessibilityValue(actualAudioOutput)
+  }
+
+  private func cameraAction(diameter: CGFloat) -> some View {
+    let title =
+      camera.needsStopRetry
+      ? "Retry stopping camera"
+      : camera.wantsCamera ? "Turn camera off" : "Turn camera on"
+    return Button {
+      camera.request(!camera.wantsCamera && !camera.needsStopRetry)
+    } label: {
+      Group {
+        if camera.state == .starting || camera.state == .stopping {
+          ProgressView().controlSize(.regular)
+        } else {
+          Image(systemName: camera.state == .on ? "video.fill" : "video.slash")
+        }
+      }
+      .frame(width: diameter, height: diameter)
+    }
+    .nativeActionStyle()
+    .buttonBorderShape(.circle)
+    .accessibilityLabel(title)
+    .accessibilityValue(cameraStatus)
+  }
+
+  private func microphoneAction(diameter: CGFloat) -> some View {
+    Button(action: onMicrophone) {
+      Label(
+        presentation.isMicrophoneMuted ? "Unmute microphone" : "Mute microphone",
+        systemImage: presentation.isMicrophoneMuted ? "mic.slash" : "mic.fill"
+      )
+      .labelStyle(.iconOnly)
+      .frame(width: diameter, height: diameter)
+    }
+    .nativeActionStyle()
+    .buttonBorderShape(.circle)
+    .disabled(presentation.isConnecting)
+    .accessibilityValue(presentation.isMicrophoneMuted ? "Muted" : "On")
+  }
+
+  private func interruptAction(diameter: CGFloat) -> some View {
+    Button(action: onInterrupt) {
+      Label("Interrupt", systemImage: "hand.raised")
+        .labelStyle(.iconOnly)
+        .frame(width: diameter, height: diameter)
+    }
+    .nativeActionStyle()
+    .buttonBorderShape(.circle)
+    .disabled(presentation.phase != .speaking)
+    .accessibilityHint("Stops the current response and keeps listening")
   }
 }
 
@@ -107,6 +248,8 @@ struct ConversationActions: View {
     let phase: ConversationPresentation.Phase
     var muted = false
     var permission = ConversationPresentation.MicrophonePermission.allowed
+    @State private var camera = CameraControls()
+    @State private var phoneOutput = PhoneAudioOutput.speaker
 
     private var presentation: ConversationPresentation {
       .init(phase: phase, isMicrophoneMuted: muted, microphonePermission: permission)
@@ -121,18 +264,20 @@ struct ConversationActions: View {
               title: "Microphone", value: presentation.microphoneStatus, symbol: "mic")
             if phase == .speaking {
               ConversationCaption(
-                role: "GlassifAI",
+                role: "Iris",
                 text: "Here is what I can see. You can ask a follow-up question at any time.")
             }
           }.padding(20)
         }
-        .navigationTitle("GlassifAI")
+        .navigationTitle("Iris")
         .navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .bottom) {
           ConversationActions(
-            presentation: presentation, onCall: {}, onMicrophone: {}, onInterrupt: {}
+            presentation: presentation, camera: camera, cameraStatus: "Camera off",
+            phoneOutput: $phoneOutput, actualAudioOutput: "Speaker",
+            onCall: {}, onMicrophone: {}, onInterrupt: {}
           )
-          .padding().background(Color(uiColor: .systemBackground))
+          .padding(.vertical, 12).background(Color(uiColor: .systemBackground))
         }
       }
     }

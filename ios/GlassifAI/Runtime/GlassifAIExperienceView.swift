@@ -6,8 +6,6 @@ import UIKit
 struct GlassifAIExperienceView: View {
   let captureSource: CaptureSource
   let glassesImage: UIImage?
-  let glassesPlaceholder: (title: String, caption: String)
-  let glassesSDKAvailable: Bool
   let glassesStatus: String
   let glassesVideoIsLive: Bool
   let glassesNeedSystemSettings: Bool
@@ -18,9 +16,8 @@ struct GlassifAIExperienceView: View {
   @State private var showVideo = false
   @State private var microphonePermission = ConversationPresentation.MicrophonePermission
     .undetermined
-  @State private var audioRoute = AudioRoutePresentation(inputs: [], outputs: [])
+  let cameraControls: CameraControls
   @State private var cameraAccessDenied = false
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.scenePhase) private var scenePhase
 
   private var presentation: ConversationPresentation {
@@ -39,30 +36,29 @@ struct GlassifAIExperienceView: View {
   }
 
   private var videoIsLive: Bool {
-    captureSource == .iPhoneCamera ? camera.isRunning : glassesVideoIsLive
+    guard cameraControls.state == .on, cameraControls.source == captureSource else { return false }
+    return captureSource == .iPhoneCamera ? camera.isRunning : glassesVideoIsLive
   }
 
   private var videoStatus: String {
-    if captureSource == .glasses {
-      if !glassesSDKAvailable { return "Glasses unavailable" }
-      return videoIsLive ? "Live from glasses" : glassesPlaceholder.title
+    switch cameraControls.state {
+    case .off: "Camera off"
+    case .starting: "Starting camera…"
+    case .stopping: "Stopping camera…"
+    case .paused: "Camera paused"
+    case .on:
+      if !videoIsLive {
+        "Waiting for video"
+      } else {
+        captureSource == .glasses ? "Live from glasses" : "Live from iPhone"
+      }
+    case .failed: "Camera unavailable"
     }
-    if cameraAccessDenied { return "Camera access needed" }
-    if camera.errorMessage != nil { return "Camera unavailable" }
-    return camera.isRunning ? "Live from iPhone" : "Camera starting"
   }
 
-  private var videoDetail: String {
-    if captureSource == .glasses {
-      if !glassesSDKAvailable {
-        return
-          "Glasses support is unavailable on this device. Choose the iPhone camera in Settings."
-      }
-      return videoIsLive
-        ? "Your glasses camera is available for visual questions." : glassesPlaceholder.caption
-    }
-    return camera.errorMessage
-      ?? "The iPhone back camera supplies visual context for your questions."
+  private var videoDetail: String? {
+    if case .failed(let message) = cameraControls.state { return message }
+    return nil
   }
 
   private var needsSystemSettings: Bool {
@@ -79,20 +75,20 @@ struct GlassifAIExperienceView: View {
               Label("Microphone access needed", systemImage: "mic.slash")
                 .font(.headline)
               Text(
-                "Allow Microphone access for GlassifAI in iPhone Settings, then try the conversation again."
+                "Allow Microphone access for Iris in iPhone Settings, then try the conversation again."
               )
               .foregroundStyle(.secondary)
               OpenSystemSettingsButton()
             }
           }
           if !voice.assistantCaption.isEmpty {
-            ConversationCaption(role: "GlassifAI", text: voice.assistantCaption)
+            ConversationCaption(role: "Iris", text: voice.assistantCaption)
           } else if !voice.userTranscript.isEmpty {
             ConversationCaption(role: "You", text: voice.userTranscript)
           }
           sessionStatus
           videoPreviewButton
-          if !videoIsLive {
+          if let videoDetail {
             VStack(alignment: .leading, spacing: 8) {
               Text(videoDetail).font(.subheadline).foregroundStyle(.secondary)
               if needsSystemSettings { OpenSystemSettingsButton() }
@@ -105,7 +101,7 @@ struct GlassifAIExperienceView: View {
         .padding(20)
         .frame(maxWidth: .infinity)
       }
-      .navigationTitle("GlassifAI")
+      .navigationTitle("Iris")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .topBarTrailing) {
@@ -116,12 +112,16 @@ struct GlassifAIExperienceView: View {
       .safeAreaInset(edge: .bottom, spacing: 0) {
         ConversationActions(
           presentation: presentation,
+          camera: cameraControls,
+          cameraStatus: videoStatus,
+          phoneOutput: captureSource == .iPhoneCamera ? phoneOutput : nil,
+          actualAudioOutput: voice.audioRoute.output,
           onCall: {
             Task {
               if voice.isActive {
                 await voice.stop()
               } else {
-                await voice.start(prefersBluetoothHFP: captureSource == .glasses)
+                await voice.start()
               }
             }
           },
@@ -129,7 +129,6 @@ struct GlassifAIExperienceView: View {
           onInterrupt: { voice.stopSpeaking() }
         )
         .frame(maxWidth: 640)
-        .padding(.horizontal, 20)
         .padding(.vertical, 12)
         .frame(maxWidth: .infinity)
         .background(Color(uiColor: .systemBackground))
@@ -142,7 +141,6 @@ struct GlassifAIExperienceView: View {
         glassesImage: glassesImage, isLive: videoIsLive, status: videoStatus,
         detail: videoDetail, needsSystemSettings: needsSystemSettings)
     }
-    .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: voice.state)
     .sensoryFeedback(trigger: voice.state) { _, state in
       switch state {
       case .listening: .success
@@ -156,7 +154,7 @@ struct GlassifAIExperienceView: View {
     }
     .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
     .onChange(of: voice.state) { _, _ in refreshDeviceStatus() }
-    .onChange(of: camera.errorMessage) { _, _ in refreshDeviceStatus() }
+    .onChange(of: cameraControls.state) { _, _ in refreshDeviceStatus() }
     .onChange(of: camera.isRunning) { _, _ in refreshDeviceStatus() }
     .onChange(of: scenePhase) { _, phase in
       if phase == .active { refreshDeviceStatus() }
@@ -165,7 +163,7 @@ struct GlassifAIExperienceView: View {
       NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
         .receive(on: RunLoop.main)
     ) { _ in
-      refreshDeviceStatus()
+      if !voice.isActive { voice.refreshAudioRoute() }
     }
   }
 
@@ -173,16 +171,31 @@ struct GlassifAIExperienceView: View {
     VStack(alignment: .leading, spacing: 14) {
       Text("Session").font(.headline).accessibilityAddTraits(.isHeader)
       SessionStatusRow(
-        title: "ChatGPT", value: auth.isAuthenticated ? "Account connected" : "Not connected",
-        symbol: "bubble.left.and.bubble.right")
-      SessionStatusRow(title: "Glasses", value: glassesStatus, symbol: "eyeglasses")
+        title: "ChatGPT", value: auth.isAuthenticated ? "Account connected" : "Not connected"
+      ) {
+        ChatGPTGlyph()
+      }
+      SessionStatusRow(title: "Glasses", value: glassesStatus) {
+        Image(.irisGlasses)
+      }
       SessionStatusRow(
         title: "Microphone", value: presentation.microphoneStatus,
         symbol: voice.isMicrophoneMuted ? "mic.slash" : "mic")
-      SessionStatusRow(title: "Audio input", value: audioRoute.input, symbol: "waveform")
-      SessionStatusRow(title: "Audio output", value: audioRoute.output, symbol: "speaker.wave.2")
+      if voice.isActive || captureSource == .glasses {
+        SessionStatusRow(title: "Audio input", value: voice.audioRoute.input, symbol: "waveform")
+        SessionStatusRow(
+          title: "Audio output", value: voice.audioRoute.output, symbol: "speaker.wave.2")
+      }
+      if let message = voice.audioRouteMessage {
+        Text(message).font(.subheadline).foregroundStyle(.secondary)
+      }
       SessionStatusRow(title: "Video", value: videoStatus, symbol: "video")
+
     }
+  }
+
+  private var phoneOutput: Binding<PhoneAudioOutput> {
+    Binding(get: { voice.phoneOutput }, set: { voice.selectPhoneOutput($0) })
   }
 
   private var videoPreviewButton: some View {
@@ -212,8 +225,7 @@ struct GlassifAIExperienceView: View {
     .accessibilityHint("Expands the current camera view")
   }
 
-  /// Read-only presentation. Routing and permission requests remain with their
-  /// existing owners in the realtime and camera implementations.
+  /// The realtime session owns route policy and publishes the actual ports.
   private func refreshDeviceStatus() {
     switch AVAudioApplication.shared.recordPermission {
     case .granted: microphonePermission = .allowed
@@ -221,8 +233,6 @@ struct GlassifAIExperienceView: View {
     case .undetermined: microphonePermission = .undetermined
     @unknown default: microphonePermission = .undetermined
     }
-    let route = AVAudioSession.sharedInstance().currentRoute
-    audioRoute = .init(inputs: route.inputs.map(\.portName), outputs: route.outputs.map(\.portName))
     let cameraPermission = AVCaptureDevice.authorizationStatus(for: .video)
     cameraAccessDenied = cameraPermission == .denied || cameraPermission == .restricted
   }

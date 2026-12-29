@@ -1,4 +1,4 @@
-import AVFoundation
+@preconcurrency import AVFoundation
 import CoreImage
 import SwiftUI
 import UIKit
@@ -7,11 +7,12 @@ import os
 @MainActor
 final class GlassifAICamera: NSObject, ObservableObject {
   @Published private(set) var isRunning = false
-  @Published private(set) var errorMessage: String?
 
   let captureSession = AVCaptureSession()
   let expandedPreview = ExpandedCameraPreview.Feed()
-  var onVisionJPEG: ((Data) -> Void)?
+  var onVisionJPEG: ((Data, UUID) -> Void)?
+  private let frameID = OSAllocatedUnfairLock<UUID?>(initialState: nil)
+  nonisolated var captureGeneration: UUID? { frameID.withLock { $0 } }
 
   private let sessionQueue = DispatchQueue(label: "ai.glassifai.camera.session")
   private let outputQueue = DispatchQueue(label: "ai.glassifai.camera.frames")
@@ -19,35 +20,51 @@ final class GlassifAICamera: NSObject, ObservableObject {
   private var configured = false
   private var lastVisionFrame = Date.distantPast
 
-  func start() async {
+  func start(id: UUID, isCurrent: () -> Bool) async -> String? {
     let authorized = await requestPermission()
+    guard isCurrent() else { return nil }
     guard authorized else {
-      errorMessage = "Camera access is required to let GlassifAI see with your iPhone."
-      return
+      return "Allow Camera access for Iris in iPhone Settings."
     }
     do {
       try await configureIfNeeded()
-      await withCheckedContinuation { continuation in
-        sessionQueue.async { [captureSession] in
+      guard isCurrent() else { return nil }
+      lastVisionFrame = .distantPast
+      frameID.withLock { $0 = id }
+      expandedPreview.setEnabled(true)
+      isRunning = await withCheckedContinuation { continuation in
+        sessionQueue.async { [captureSession, frameID] in
+          guard frameID.withLock({ $0 }) == id else {
+            continuation.resume(returning: false)
+            return
+          }
           if !captureSession.isRunning { captureSession.startRunning() }
-          continuation.resume()
+          continuation.resume(returning: captureSession.isRunning && !captureSession.isInterrupted)
         }
       }
-      isRunning = true
-      errorMessage = nil
+      return isRunning ? nil : "The iPhone camera could not start."
     } catch {
-      errorMessage = "The iPhone camera could not start."
+      return "The iPhone camera could not start."
     }
   }
 
-  func stop() async {
-    await withCheckedContinuation { continuation in
-      sessionQueue.async { [captureSession] in
+  func invalidateFrames() {
+    frameID.withLock { $0 = nil }
+    lastVisionFrame = .distantPast
+    expandedPreview.setEnabled(false)
+  }
+
+  func stop() async -> String? {
+    invalidateFrames()
+    let stopped = await withCheckedContinuation { continuation in
+      sessionQueue.async { [captureSession, outputQueue] in
         if captureSession.isRunning { captureSession.stopRunning() }
-        continuation.resume()
+        let stopped = !captureSession.isRunning
+        outputQueue.async { continuation.resume(returning: stopped) }
       }
     }
-    isRunning = false
+    isRunning = !stopped
+    return stopped ? nil : "The iPhone camera has not stopped. Try turning it off again."
   }
 
   private func requestPermission() async -> Bool {
@@ -61,40 +78,45 @@ final class GlassifAICamera: NSObject, ObservableObject {
   private func configureIfNeeded() async throws {
     guard !configured else { return }
     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-      sessionQueue.async { [weak self] in
+      sessionQueue.async { [weak self, captureSession, outputQueue] in
         guard let self else {
           continuation.resume(throwing: CameraError.unavailable)
           return
         }
         do {
-          self.captureSession.beginConfiguration()
-          defer { self.captureSession.commitConfiguration() }
-          self.captureSession.sessionPreset = .high
-          guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else {
+          captureSession.beginConfiguration()
+          defer { captureSession.commitConfiguration() }
+          captureSession.sessionPreset = .high
+          guard
+            let device = AVCaptureDevice.default(
+              .builtInWideAngleCamera, for: .video, position: .back)
+          else {
             throw CameraError.unavailable
           }
           let input = try AVCaptureDeviceInput(device: device)
-          guard self.captureSession.canAddInput(input) else { throw CameraError.unavailable }
-          self.captureSession.addInput(input)
+          guard captureSession.canAddInput(input) else { throw CameraError.unavailable }
 
           let output = AVCaptureVideoDataOutput()
           output.alwaysDiscardsLateVideoFrames = true
           output.videoSettings = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
           ]
-          output.setSampleBufferDelegate(self, queue: self.outputQueue)
-          guard self.captureSession.canAddOutput(output) else { throw CameraError.unavailable }
-          self.captureSession.addOutput(output)
-          if let connection = output.connection(with: .video), connection.isVideoRotationAngleSupported(90) {
+          output.setSampleBufferDelegate(self, queue: outputQueue)
+          guard captureSession.canAddOutput(output) else { throw CameraError.unavailable }
+          captureSession.addInput(input)
+          captureSession.addOutput(output)
+          if let connection = output.connection(with: .video),
+            connection.isVideoRotationAngleSupported(90)
+          {
             connection.videoRotationAngle = 90
           }
-          self.configured = true
           continuation.resume()
         } catch {
           continuation.resume(throwing: error)
         }
       }
     }
+    configured = true
   }
 }
 
@@ -104,15 +126,20 @@ extension GlassifAICamera: AVCaptureVideoDataOutputSampleBufferDelegate {
     didOutput sampleBuffer: CMSampleBuffer,
     from connection: AVCaptureConnection
   ) {
-    guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+    guard let id = frameID.withLock({ $0 }),
+      let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer)
+    else { return }
     expandedPreview.enqueue(sampleBuffer)
     Task { @MainActor [weak self] in
-      guard let self, Date().timeIntervalSince(self.lastVisionFrame) >= 1 else { return }
+      guard let self, self.frameID.withLock({ $0 }) == id,
+        Date().timeIntervalSince(self.lastVisionFrame) >= 1
+      else { return }
       self.lastVisionFrame = Date()
       let image = CIImage(cvPixelBuffer: pixelBuffer)
       guard let cgImage = self.ciContext.createCGImage(image, from: image.extent),
-            let jpeg = UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.58) else { return }
-      self.onVisionJPEG?(jpeg)
+        let jpeg = UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.58)
+      else { return }
+      self.onVisionJPEG?(jpeg, id)
     }
   }
 }
@@ -172,37 +199,54 @@ struct ExpandedCameraPreview: UIViewRepresentable {
   }
 
   final class Feed: Sendable {
-    private let renderer = OSAllocatedUnfairLock<AVSampleBufferVideoRenderer?>(initialState: nil)
+    private struct State: Sendable {
+      var renderer: AVSampleBufferVideoRenderer?
+      var enabled = true
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    func setEnabled(_ enabled: Bool) {
+      state.withLock {
+        $0.enabled = enabled
+        if !enabled {
+          $0.renderer?.flush(removingDisplayedImage: true, completionHandler: nil)
+        }
+      }
+    }
 
     func connect(_ videoRenderer: AVSampleBufferVideoRenderer) {
-      renderer.withLock { $0 = videoRenderer }
+      state.withLock { $0.renderer = videoRenderer }
     }
 
     func disconnect(_ videoRenderer: AVSampleBufferVideoRenderer) {
-      renderer.withLock {
-        if $0 === videoRenderer { $0 = nil }
+      state.withLock {
+        if $0.renderer === videoRenderer { $0.renderer = nil }
       }
     }
 
     func enqueue(_ sampleBuffer: CMSampleBuffer) {
-      guard let videoRenderer = renderer.withLock({ $0 }) else { return }
-      if videoRenderer.requiresFlushToResumeDecoding {
-        videoRenderer.flush()
+      // The buffer is rendered synchronously on the capture output queue.
+      state.withLockUnchecked { state in
+        guard state.enabled, let videoRenderer = state.renderer else { return }
+        if videoRenderer.requiresFlushToResumeDecoding {
+          videoRenderer.flush()
+        }
+        guard videoRenderer.isReadyForMoreMediaData else { return }
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(
+          sampleBuffer, createIfNecessary: true),
+          CFArrayGetCount(attachments) > 0,
+          let first = CFArrayGetValueAtIndex(attachments, 0)
+        {
+          let sampleAttachments = Unmanaged<CFMutableDictionary>.fromOpaque(first)
+            .takeUnretainedValue()
+          CFDictionarySetValue(
+            sampleAttachments,
+            Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+            Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+        }
+        videoRenderer.enqueue(sampleBuffer)
       }
-      guard videoRenderer.isReadyForMoreMediaData else { return }
-      if let attachments = CMSampleBufferGetSampleAttachmentsArray(
-        sampleBuffer, createIfNecessary: true),
-        CFArrayGetCount(attachments) > 0,
-        let first = CFArrayGetValueAtIndex(attachments, 0)
-      {
-        let sampleAttachments = Unmanaged<CFMutableDictionary>.fromOpaque(first)
-          .takeUnretainedValue()
-        CFDictionarySetValue(
-          sampleAttachments,
-          Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-          Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
-      }
-      videoRenderer.enqueue(sampleBuffer)
     }
   }
 }

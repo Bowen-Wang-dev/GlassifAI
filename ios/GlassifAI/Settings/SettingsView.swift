@@ -12,8 +12,12 @@ struct SettingsView: View {
         Section {
           Picker("Camera source", selection: $captureSourceRaw) {
             ForEach(CaptureSource.allCases, id: \.rawValue) { source in
-              Label(source.label, systemImage: source == .glasses ? "eyeglasses" : "iphone")
-                .tag(source.rawValue)
+              Label {
+                Text(source.label)
+              } icon: {
+                source == .glasses ? Image(.irisGlasses) : Image(systemName: "iphone")
+              }
+              .tag(source.rawValue)
             }
           }
           .pickerStyle(.inline)
@@ -22,8 +26,8 @@ struct SettingsView: View {
         } footer: {
           Text(
             captureSourceRaw == CaptureSource.glasses.rawValue
-              ? "Uses the camera in your Meta glasses. If registration is needed, setup opens when you return. Changing source ends the current voice conversation."
-              : "Uses this iPhone’s back camera. Changing source ends the current voice conversation."
+              ? "Uses the camera in your Meta glasses. If registration is needed, setup opens when you return. Changing source turns off the current camera."
+              : "Uses this iPhone’s back camera. Changing source turns off the current camera."
           )
         }
 
@@ -31,7 +35,11 @@ struct SettingsView: View {
           NavigationLink {
             ChatGPTAccountView()
           } label: {
-            Label("ChatGPT account", systemImage: "person.crop.circle")
+            Label {
+              Text("ChatGPT account")
+            } icon: {
+              ChatGPTGlyph()
+            }
           }
           LabeledContent(
             "Account status", value: chatGPT.isAuthenticated ? "Connected" : "Not connected")
@@ -59,7 +67,7 @@ struct SettingsView: View {
             LabeledContent("Available vision model", value: model)
           }
         } header: {
-          Text("About GlassifAI")
+          Text("About Iris")
         } footer: {
           Text(
             "Voice and vision run directly between this iPhone and ChatGPT. No Mac, gateway, or API key."

@@ -67,8 +67,12 @@ struct ChatGPTAccountContent: View {
           .nativeActionStyle(prominent: true)
       case .unauthenticated:
         Button(action: onConnect) {
-          Label("Continue with ChatGPT", systemImage: "bubble.left.and.bubble.right")
-            .frame(maxWidth: .infinity, minHeight: 44)
+          Label {
+            Text("Continue with ChatGPT")
+          } icon: {
+            ChatGPTGlyph()
+          }
+          .frame(maxWidth: .infinity, minHeight: 44)
         }
         .nativeActionStyle(prominent: true)
       }
@@ -101,7 +105,7 @@ struct ChatGPTAccountView: View {
       }
       Section("Voice and vision") {
         Text(
-          "GlassifAI uses your ChatGPT plan for live voice and visual questions. Availability depends on your account."
+          "Iris uses your ChatGPT plan for live voice and visual questions. Availability depends on your account."
         )
         .foregroundStyle(.secondary)
       }
@@ -138,7 +142,7 @@ struct ChatGPTConsentView: View {
     NavigationStack {
       Form {
         Section {
-          Text("GlassifAI uses your ChatGPT plan for live voice and visual requests.")
+          Text("Iris uses your ChatGPT plan for live voice and visual requests.")
         }
         Section("Before you connect") {
           Label("Credentials are protected by this iPhone’s Keychain", systemImage: "key")

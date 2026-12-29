@@ -1,7 +1,7 @@
 import AVFoundation
 import Combine
 import Foundation
-import LiveKitWebRTC
+@preconcurrency import LiveKitWebRTC
 
 @MainActor
 final class GlassifAIRealtimeSession: NSObject, ObservableObject {
@@ -18,6 +18,12 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
   @Published private(set) var userTranscript = ""
   @Published private(set) var assistantCaption = ""
   @Published private(set) var isMicrophoneMuted = false
+  @Published private var audioPolicy = ConversationAudioPolicy()
+  @Published private(set) var audioRoute = AudioRoutePresentation(inputs: [], outputs: [])
+  @Published private(set) var audioRouteMessage: String?
+
+  var phoneOutput: PhoneAudioOutput { audioPolicy.phoneOutput }
+  var onCameraCommand: ((CameraVoiceCommand) async -> Result<Bool, CameraControlError>)?
 
   var isActive: Bool {
     switch state {
@@ -28,19 +34,30 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
 
   private let factory = LKRTCPeerConnectionFactory()
   private var peer: LKRTCPeerConnection?
+  private var sessionID = UUID()
+  private var pendingPreparation: Task<Void, Error>?
+  private var pendingSignaling: Task<EmbeddedCodexResult, Error>?
   private var dataChannel: LKRTCDataChannel?
   private var audioTrack: LKRTCAudioTrack?
-  private var audioRouteObserver: NSObjectProtocol?
-  private var prefersBluetoothHFP = false
-  private var latestVisionJPEG: Data?
-  private var latestVisionDate = Date.distantPast
-  private var visionTask: Task<Void, Never>?
+  private var audioObservers: [NSObjectProtocol] = []
+  private var ownsAudioActivation = false
+  private var audioInterrupted = false
+  private var preferredHFPInputID: String?
+  private var visionCache = VisionFrameCache()
+  private var handledHandoffs: Set<String> = []
+  private var cameraVoiceAuthorization = CameraVoiceAuthorization()
+  private var visionTasks: [String: Task<Void, Never>] = [:]
+  private var cameraCommandTasks: [String: Task<Void, Never>] = [:]
   private var sidebandEventTask: Task<Void, Never>?
   private var streamingCaptionRole = ""
   private var streamingCaptionMessageId = ""
   private var streamingCaptionText = ""
-  func start(prefersBluetoothHFP: Bool = false) async {
+
+  func start() async {
     guard !isActive else { return }
+    audioPolicy.phoneOutput = .speaker
+    let id = UUID()
+    sessionID = id
     state = .connecting
     userTranscript = ""
     isMicrophoneMuted = false
@@ -50,85 +67,166 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
     streamingCaptionText = ""
 
     do {
-      try configureAudioSession(prefersBluetoothHFP: prefersBluetoothHFP)
-      let configuration = LKRTCConfiguration()
-      configuration.sdpSemantics = .unifiedPlan
-      configuration.bundlePolicy = .maxBundle
-      configuration.continualGatheringPolicy = .gatherContinually
-      let constraints = LKRTCMediaConstraints(
-        mandatoryConstraints: nil,
-        optionalConstraints: ["DtlsSrtpKeyAgreement": "true"])
-      guard let peer = factory.peerConnection(
-        with: configuration,
-        constraints: constraints,
-        delegate: self) else {
-        throw RealtimeError.peerCreationFailed
-      }
-      self.peer = peer
+      // Finishing native cleanup from a cancelled connection precedes a retry.
+      if let pendingPreparation { _ = await pendingPreparation.result }
+      guard sessionID == id else { return }
+      let preparation = Task { try await prepareCall(id: id) }
+      pendingPreparation = preparation
+      try await preparation.value
+      guard sessionID == id, let peer, let channel = dataChannel else { return }
 
-      let audioConstraints = LKRTCMediaConstraints(
-        mandatoryConstraints: [
-          "googEchoCancellation": "true",
-          "googAutoGainControl": "true",
-          "googNoiseSuppression": "true",
-        ],
-        optionalConstraints: nil)
-      let source = factory.audioSource(with: audioConstraints)
-      let audioTrack = factory.audioTrack(with: source, trackId: "glassifai-audio")
-      self.audioTrack = audioTrack
-      audioTrack.isEnabled = !isMicrophoneMuted
-      guard peer.add(audioTrack, streamIds: ["glassifai"]) != nil else {
-        throw RealtimeError.audioTrackFailed
-      }
-
-      let videoTransceiver = LKRTCRtpTransceiverInit()
-      videoTransceiver.direction = .sendOnly
-      guard peer.addTransceiver(of: .video, init: videoTransceiver) != nil else {
-        throw RealtimeError.peerCreationFailed
-      }
-
-      let channelConfiguration = LKRTCDataChannelConfiguration()
-      channelConfiguration.isOrdered = true
-      channelConfiguration.isNegotiated = true
-      channelConfiguration.channelId = 0
-      guard let channel = peer.dataChannel(forLabel: "", configuration: channelConfiguration) else {
-        throw RealtimeError.dataChannelFailed
-      }
-      channel.delegate = self
-      dataChannel = channel
-
-      let offer = try await createOffer(peer: peer, constraints: constraints)
+      let offer = try await createOffer(peer: peer, constraints: Self.offerConstraints())
+      guard self.peer === peer else { return }
       try await setLocalDescription(offer, peer: peer)
       for _ in 0..<25 where peer.iceGatheringState != .complete {
         try? await Task.sleep(nanoseconds: 100_000_000)
       }
+      guard self.peer === peer else { return }
       let localSDP = peer.localDescription?.sdp ?? offer.sdp
-      let answerSDP = try await createDirectRealtimeCall(sdp: localSDP)
+      let answerSDP = try await createDirectRealtimeCall(sdp: localSDP, sessionID: id)
+      guard self.peer === peer else { return }
       let answer = LKRTCSessionDescription(type: .answer, sdp: answerSDP)
       try await setRemoteDescription(answer, peer: peer)
 
       for _ in 0..<100 where channel.readyState != .open {
         try? await Task.sleep(nanoseconds: 100_000_000)
       }
+      guard self.peer === peer else { return }
       guard channel.readyState == .open else { throw RealtimeError.connectionTimedOut }
       state = .listening
       startSidebandEventLoop()
     } catch {
-      await tearDown()
+      guard sessionID == id else { return }
+      tearDown()
       state = .failed(error.localizedDescription)
     }
   }
 
+  // The detached task assembles the WebRTC objects and hands them to the
+  // main actor before offer negotiation or UI updates.
+  private struct PreparedCall: @unchecked Sendable {
+    let peer: LKRTCPeerConnection
+    let channel: LKRTCDataChannel
+    let track: LKRTCAudioTrack
+    let preferredInputID: String?
+  }
+
+  private func prepareCall(id: UUID) async throws {
+    defer { pendingPreparation = nil }
+    guard sessionID == id else { return }
+    let policy = audioPolicy
+    let factory = factory
+    let prepared = try await Task.detached(priority: .userInitiated) { [self] in
+      try Self.prepareNativeCall(factory: factory, delegate: self, policy: policy)
+    }.value
+    guard sessionID == id else {
+      await Task.detached(priority: .userInitiated) {
+        prepared.peer.delegate = nil
+        prepared.peer.close()
+        Self.deactivateAudio(preferredInputID: prepared.preferredInputID)
+      }.value
+      return
+    }
+
+    peer = prepared.peer
+    audioTrack = prepared.track
+    prepared.track.isEnabled = !isMicrophoneMuted
+    dataChannel = prepared.channel
+    prepared.channel.delegate = self
+    preferredHFPInputID = prepared.preferredInputID
+    ownsAudioActivation = true
+    observeAudioSession(id: id)
+    if audioPolicy == policy {
+      updateAudioRoute()
+    } else {
+      refreshAudioRoute()
+    }
+  }
+
+  private nonisolated static func offerConstraints() -> LKRTCMediaConstraints {
+    LKRTCMediaConstraints(
+      mandatoryConstraints: nil,
+      optionalConstraints: ["DtlsSrtpKeyAgreement": "true"])
+  }
+
+  private nonisolated static func prepareNativeCall(
+    factory: LKRTCPeerConnectionFactory,
+    delegate: LKRTCPeerConnectionDelegate,
+    policy: ConversationAudioPolicy
+  ) throws -> PreparedCall {
+    let configuration = LKRTCConfiguration()
+    configuration.sdpSemantics = .unifiedPlan
+    configuration.bundlePolicy = .maxBundle
+    configuration.continualGatheringPolicy = .gatherContinually
+    guard
+      let peer = factory.peerConnection(
+        with: configuration,
+        constraints: Self.offerConstraints(),
+        delegate: delegate)
+    else {
+      throw RealtimeError.peerCreationFailed
+    }
+    var prepared = false
+    defer {
+      if !prepared {
+        peer.delegate = nil
+        peer.close()
+      }
+    }
+
+    let audioConstraints = LKRTCMediaConstraints(
+      mandatoryConstraints: [
+        "googEchoCancellation": "true",
+        "googAutoGainControl": "true",
+        "googNoiseSuppression": "true",
+      ],
+      optionalConstraints: nil)
+    let source = factory.audioSource(with: audioConstraints)
+    let audioTrack = factory.audioTrack(with: source, trackId: "glassifai-audio")
+    guard peer.add(audioTrack, streamIds: ["glassifai"]) != nil else {
+      throw RealtimeError.audioTrackFailed
+    }
+
+    let videoTransceiver = LKRTCRtpTransceiverInit()
+    videoTransceiver.direction = .sendOnly
+    guard peer.addTransceiver(of: .video, init: videoTransceiver) != nil else {
+      throw RealtimeError.peerCreationFailed
+    }
+
+    let channelConfiguration = LKRTCDataChannelConfiguration()
+    channelConfiguration.isOrdered = true
+    channelConfiguration.isNegotiated = true
+    channelConfiguration.channelId = 0
+    guard let channel = peer.dataChannel(forLabel: "", configuration: channelConfiguration) else {
+      throw RealtimeError.dataChannelFailed
+    }
+    var preferredInputID: String?
+    try activateAudio(policy: policy, preferredInputID: &preferredInputID)
+    prepared = true
+    return PreparedCall(
+      peer: peer, channel: channel, track: audioTrack,
+      preferredInputID: preferredInputID)
+  }
+
   func stop() async {
     sendEvent(["type": "session.close"])
-    await tearDown()
+    tearDown()
     state = .disconnected
   }
 
   func submitVisionJPEG(_ jpeg: Data) {
-    guard jpeg.count <= 1_500_000 else { return }
-    latestVisionJPEG = jpeg
-    latestVisionDate = Date()
+    visionCache.submit(jpeg)
+  }
+
+  func clearVision() {
+    visionCache.clear()
+    let requests = visionTasks
+    visionTasks.removeAll()
+    for (id, task) in requests {
+      task.cancel()
+      sendDelegationContext(
+        "The camera view is no longer available. Do not use it for this answer.", handoffId: id)
+    }
   }
 
   func stopSpeaking() {
@@ -145,11 +243,22 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
     audioTrack?.isEnabled = !isMicrophoneMuted
   }
 
-  private func createDirectRealtimeCall(sdp: String) async throws -> String {
+  private func createDirectRealtimeCall(sdp: String, sessionID id: UUID) async throws -> String {
     let tokens = try await ChatGPTAuthSession.shared.freshTokens()
-    let result = try await EmbeddedCodexBridge.startRealtime(tokens: tokens, sdp: sdp)
+    // The native bridge has one sideband slot. Let an abandoned request return
+    // before creating the next one.
+    if let pendingSignaling { _ = await pendingSignaling.result }
+    guard sessionID == id else { throw CancellationError() }
+    let signaling = Task { try await EmbeddedCodexBridge.startRealtime(tokens: tokens, sdp: sdp) }
+    pendingSignaling = signaling
+    let response = await signaling.result
+    try Task.checkCancellation()
+    guard sessionID == id else { throw CancellationError() }
+    pendingSignaling = nil
+    let result = try response.get()
     guard result.ok, let answer = result.sdp,
-          answer.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("v=0") else {
+      answer.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("v=0")
+    else {
       throw RealtimeError.signalingFailed(
         "Embedded Codex could not start ChatGPT Live. \(result.error ?? "Unknown error")")
     }
@@ -162,12 +271,14 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
       var ticks = 0
       while !Task.isCancelled {
         while let event = EmbeddedCodexBridge.nextSidebandEvent() {
-          self?.handleDelegation(event)
+          self?.handleSidebandEvent(event)
         }
         if ticks.isMultiple(of: 10) {
           let status = EmbeddedCodexBridge.sidebandStatus()
-          if status.contains("failed") || status.hasPrefix("server error") || status == "server closed" {
-            self?.state = .failed("The visual context channel disconnected. Tap to reconnect.")
+          if status.contains("failed") || status.hasPrefix("server error")
+            || status == "server closed"
+          {
+            NSLog("[GlassifAI] Realtime client delegation channel closed")
             return
           }
         }
@@ -177,42 +288,94 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
     }
   }
 
+  private func handleSidebandEvent(_ event: [String: Any]) {
+    if event["type"] as? String == "user_turn.completed",
+      let transcript = event["transcript"] as? String
+    {
+      cameraVoiceAuthorization.recordUserTurn(transcript)
+    } else {
+      handleDelegation(event)
+    }
+  }
 
   private func handleDelegation(_ event: [String: Any]) {
-    guard let item = event["item"] as? [String: Any],
-          item["type"] as? String == "delegation",
-          item["target"] as? String == "client",
-          let handoffId = item["id"] as? String else { return }
+    guard isActive, state != .connecting,
+      let item = event["item"] as? [String: Any],
+      item["type"] as? String == "delegation",
+      item["target"] as? String == "client",
+      let handoffId = item["id"] as? String,
+      handledHandoffs.insert(handoffId).inserted
+    else { return }
     let content = item["content"] as? [[String: Any]] ?? []
     let question = content.compactMap { entry -> String? in
       guard entry["type"] as? String == "input_text" else { return nil }
       return entry["text"] as? String
-    }.joined()
-    visionTask?.cancel()
-    visionTask = Task { [weak self] in
-      guard let self else { return }
+    }.joined(separator: " ")
+    let id = sessionID
+    if let command = CameraVoiceCommand(transcript: question) {
+      cameraCommandTasks[handoffId] = Task { [weak self] in
+        guard let self, !Task.isCancelled, self.sessionID == id else { return }
+        defer {
+          if self.sessionID == id { self.cameraCommandTasks[handoffId] = nil }
+        }
+        guard await self.authorizeCameraCommand(command) else {
+          if !Task.isCancelled, self.isActive {
+            self.sendDelegationContext(
+              "The camera command could not be verified. Ask for a direct command or suggest the in-app camera control.",
+              handoffId: handoffId)
+          }
+          return
+        }
+        let result = await self.onCameraCommand?(command)
+        guard !Task.isCancelled, self.isActive else { return }
+        let message: String
+        switch result {
+        case .success(true): message = "The camera is on. Confirm in the user's language."
+        case .success(false): message = "The camera is off. Confirm in the user's language."
+        case .failure(let error): message = "The camera command failed: \(error.message)"
+        case nil: message = "The camera command failed. Camera controls are unavailable."
+        }
+        self.sendDelegationContext(message, handoffId: handoffId)
+      }
+      return
+    }
+
+    let generation = visionCache.generation
+    visionTasks[handoffId] = Task { [weak self] in
+      guard let self, !Task.isCancelled, self.sessionID == id else { return }
+      defer {
+        if self.sessionID == id { self.visionTasks[handoffId] = nil }
+      }
       let result: String
       do {
-        result = try await inspectCurrentView(question: question)
+        result = try await self.inspectCurrentView(question: question, generation: generation)
       } catch {
-        result = "I could not inspect the current view. Ask the user to hold still and try again."
+        result = "I could not inspect the current view. Ask the user to try again."
       }
-      guard !Task.isCancelled else { return }
-      sendDelegationContext(result, handoffId: handoffId)
+      guard !Task.isCancelled, self.visionCache.generation == generation, self.isActive else {
+        return
+      }
+      self.sendDelegationContext(result, handoffId: handoffId)
     }
+  }
+
+  private func authorizeCameraCommand(_ command: CameraVoiceCommand) async -> Bool {
+    let deadline = ContinuousClock.now + .seconds(2)
+    while !Task.isCancelled, isActive, ContinuousClock.now < deadline {
+      if cameraVoiceAuthorization.consume(command) { return true }
+      try? await Task.sleep(for: .milliseconds(50))
+    }
+    return false
   }
 
   private func sendDelegationContext(_ text: String, handoffId: String) {
-    guard EmbeddedCodexBridge.completeDelegation(handoffId: handoffId, text: text) else {
-      state = .failed("The visual context channel disconnected. Tap to reconnect.")
-      return
+    if !EmbeddedCodexBridge.completeDelegation(handoffId: handoffId, text: text) {
+      NSLog("[GlassifAI] Could not return client delegation")
     }
   }
 
-
-  private func inspectCurrentView(question: String) async throws -> String {
-    guard let jpeg = latestVisionJPEG,
-          Date().timeIntervalSince(latestVisionDate) <= 10 else {
+  private func inspectCurrentView(question: String, generation: UUID) async throws -> String {
+    guard visionCache.generation == generation, visionCache.freshJPEG() != nil else {
       return "No fresh camera frame is available. Ask the user to point the camera and try again."
     }
     let tokens = try await ChatGPTAuthSession.shared.freshTokens()
@@ -233,27 +396,15 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
     for (name, value) in try ChatGPTAPI.codexHeaders(tokens: tokens) {
       request.setValue(value, forHTTPHeaderField: name)
     }
-    request.httpBody = try JSONSerialization.data(withJSONObject: [
-      "model": model,
-      "stream": true,
-      "store": false,
-      "instructions":
-        "You are GlassifAI visual perception. Answer only from the current image, briefly and concretely. " +
-        "State uncertainty instead of guessing.",
-      "reasoning": ["effort": "low", "summary": "auto"],
-      "text": ["verbosity": "low"],
-      "include": ["reasoning.encrypted_content"],
-      "input": [[
-        "role": "user",
-        "content": [
-          ["type": "input_text", "text": question.isEmpty ? "Describe the current view." : question],
-          ["type": "input_image", "image_url": "data:image/jpeg;base64,\(jpeg.base64EncodedString())"],
-        ],
-      ]],
-    ])
+    try Task.checkCancellation()
+    guard visionCache.generation == generation, let jpeg = visionCache.freshJPEG() else {
+      throw CancellationError()
+    }
+    request.httpBody = try makeVisionBody(jpeg: jpeg, question: question, model: model)
     let (data, response) = try await URLSession.shared.data(for: request)
     guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-          let body = String(data: data, encoding: .utf8) else {
+      let body = String(data: data, encoding: .utf8)
+    else {
       throw RealtimeError.visionFailed
     }
     let text = Self.parseResponsesText(body).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -261,12 +412,46 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
     return String(text.prefix(2_000))
   }
 
-  private func tearDown() async {
-    visionTask?.cancel()
+  private func makeVisionBody(jpeg: Data, question: String, model: String) throws -> Data {
+    try JSONSerialization.data(withJSONObject: [
+      "model": model,
+      "stream": true,
+      "store": false,
+      "instructions":
+        "You are Iris visual perception. Answer only from the current image, briefly and concretely. "
+        + "State uncertainty instead of guessing.",
+      "reasoning": ["effort": "low", "summary": "auto"],
+      "text": ["verbosity": "low"],
+      "include": ["reasoning.encrypted_content"],
+      "input": [
+        [
+          "role": "user",
+          "content": [
+            [
+              "type": "input_text",
+              "text": question.isEmpty ? "Describe the current view." : question,
+            ],
+            [
+              "type": "input_image",
+              "image_url": "data:image/jpeg;base64,\(jpeg.base64EncodedString())",
+            ],
+          ],
+        ]
+      ],
+    ])
+  }
+
+  private func tearDown() {
+    sessionID = UUID()
+    for task in visionTasks.values { task.cancel() }
+    visionTasks.removeAll()
+    for task in cameraCommandTasks.values { task.cancel() }
+    cameraCommandTasks.removeAll()
+    handledHandoffs.removeAll()
+    cameraVoiceAuthorization = .init()
     sidebandEventTask?.cancel()
     sidebandEventTask = nil
     isMicrophoneMuted = false
-    visionTask = nil
     EmbeddedCodexBridge.closeRealtime()
     dataChannel?.delegate = nil
     dataChannel?.close()
@@ -276,73 +461,182 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
     peer?.delegate = nil
     peer?.close()
     peer = nil
-    if let audioRouteObserver {
-      NotificationCenter.default.removeObserver(audioRouteObserver)
-      self.audioRouteObserver = nil
-    }
-    prefersBluetoothHFP = false
-    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    stopManagingAudio()
   }
-  private func configureAudioSession(prefersBluetoothHFP: Bool) throws {
-    let session = AVAudioSession.sharedInstance()
-    var options: AVAudioSession.CategoryOptions = [.allowBluetoothHFP, .mixWithOthers]
-    if !prefersBluetoothHFP {
+
+  func selectAudioSource(_ source: CaptureSource) {
+    guard audioPolicy.source != source else { return }
+    audioPolicy.source = source
+    refreshAudioRoute()
+  }
+
+  func selectPhoneOutput(_ output: PhoneAudioOutput) {
+    guard isActive, state != .connecting, audioPolicy.source == .iPhoneCamera else { return }
+    if audioPolicy.phoneOutput != output { audioPolicy.phoneOutput = output }
+    refreshAudioRoute()
+  }
+
+  private nonisolated static func categoryOptions(
+    for session: AVAudioSession, policy: ConversationAudioPolicy
+  ) -> AVAudioSession.CategoryOptions {
+    var options: AVAudioSession.CategoryOptions = [.mixWithOthers]
+    if #available(iOS 26.0, *) {
+      options.insert(.allowBluetoothHFP)
+    } else {
+      options.insert(.allowBluetooth)
+    }
+    let hasExternalRoute =
+      session.currentRoute.outputs.contains {
+        $0.portType != .builtInSpeaker && $0.portType != .builtInReceiver
+      } || (session.availableInputs?.contains { $0.portType != .builtInMic } ?? false)
+    if policy.defaultsToSpeaker(hasExternalRoute: hasExternalRoute) {
       options.insert(.defaultToSpeaker)
     }
-    try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
-    try session.setActive(true)
-    self.prefersBluetoothHFP = prefersBluetoothHFP
-    if let audioRouteObserver {
-      NotificationCenter.default.removeObserver(audioRouteObserver)
-    }
-    audioRouteObserver = NotificationCenter.default.addObserver(
-      forName: AVAudioSession.routeChangeNotification,
-      object: session,
-      queue: .main
-    ) { [weak self] _ in
-      Task { @MainActor in
-        self?.refreshPreferredAudioRoute()
-      }
-    }
-
-    try applyPreferredAudioRoute()
+    return options
   }
 
-  private func refreshPreferredAudioRoute() {
+  private nonisolated static func activateAudio(
+    policy: ConversationAudioPolicy, preferredInputID: inout String?
+  ) throws {
+    let rtc = LKRTCAudioSession.sharedInstance()
+    rtc.lockForConfiguration()
+    defer { rtc.unlockForConfiguration() }
     do {
-      try applyPreferredAudioRoute()
+      try applyAudioPolicy(policy, rtc, preferredInputID: &preferredInputID)
+      try rtc.setActive(true)
     } catch {
-      NSLog("[GlassifAI] audio route refresh failed: %@", error.localizedDescription)
+      try? clearPreferredHFP(rtc, preferredInputID: &preferredInputID)
+      throw error
     }
   }
 
-  private func applyPreferredAudioRoute() throws {
-    guard prefersBluetoothHFP else { return }
-    let session = AVAudioSession.sharedInstance()
-    if session.currentRoute.inputs.contains(where: { $0.portType == .bluetoothHFP }) {
-      return
-    }
-    if let glassesInput = session.availableInputs?.first(where: { $0.portType == .bluetoothHFP }) {
-      try session.overrideOutputAudioPort(.none)
-      try session.setPreferredInput(glassesInput)
-      NSLog("[GlassifAI] audio routed to Bluetooth HFP: %@", glassesInput.portName)
-    } else {
-      if session.currentRoute.outputs.contains(where: { $0.portType == .builtInSpeaker }) {
-        return
+  private func observeAudioSession(id: UUID) {
+    let session = LKRTCAudioSession.sharedInstance().session
+    let center = NotificationCenter.default
+    for name in [
+      AVAudioSession.routeChangeNotification, AVAudioSession.interruptionNotification,
+      AVAudioSession.mediaServicesWereResetNotification,
+    ] {
+      let observer = center.addObserver(forName: name, object: session, queue: nil) {
+        [weak self] notification in
+        let interruption = (notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt)
+          .flatMap(AVAudioSession.InterruptionType.init(rawValue:))
+        Task { @MainActor in
+          guard let self, self.sessionID == id, self.ownsAudioActivation else { return }
+          if let interruption { self.audioInterrupted = interruption == .began }
+          self.refreshAudioRoute()
+        }
       }
-      try session.overrideOutputAudioPort(.speaker)
-      NSLog("[GlassifAI] Bluetooth HFP unavailable; using iPhone audio")
+      audioObservers.append(observer)
     }
+  }
+
+  func refreshAudioRoute() {
+    var errorMessage: String?
+    if ownsAudioActivation, !audioInterrupted {
+      let rtc = LKRTCAudioSession.sharedInstance()
+      rtc.lockForConfiguration()
+      defer { rtc.unlockForConfiguration() }
+      do {
+        try Self.applyAudioPolicy(audioPolicy, rtc, preferredInputID: &preferredHFPInputID)
+      } catch {
+        NSLog("[GlassifAI] Audio route update failed: %@", error.localizedDescription)
+        errorMessage =
+          "Could not apply the audio preference. Check the current route and try again."
+      }
+    }
+    updateAudioRoute(errorMessage: errorMessage)
+  }
+
+  private func updateAudioRoute(errorMessage: String? = nil) {
+    let route = AVAudioSession.sharedInstance().currentRoute
+    let actual = AudioRoutePresentation(
+      inputs: route.inputs.map(\.portName), outputs: route.outputs.map(\.portName))
+    if audioRoute != actual { audioRoute = actual }
+    let hasHFP = route.inputs.contains { $0.portType == .bluetoothHFP }
+    let message =
+      errorMessage
+      ?? (ownsAudioActivation && audioPolicy.prefersBluetoothHFP && !hasHFP
+        ? "Glasses Bluetooth audio is unavailable. Connect them in iPhone Bluetooth settings or use iPhone mode."
+        : nil)
+    if audioRouteMessage != message { audioRouteMessage = message }
+  }
+
+  // Use the same configuration lock and template as WebRTC's voice I/O unit.
+  private nonisolated static func applyAudioPolicy(
+    _ policy: ConversationAudioPolicy, _ rtc: LKRTCAudioSession, preferredInputID: inout String?
+  ) throws {
+    let session = rtc.session
+    let options = categoryOptions(for: session, policy: policy)
+    let configuration = LKRTCAudioSessionConfiguration.webRTC()
+    let category = AVAudioSession.Category.playAndRecord
+    let mode = AVAudioSession.Mode.voiceChat
+    if session.category != category || session.mode != mode || session.categoryOptions != options {
+      try rtc.setCategory(category, mode: mode, options: options)
+    }
+    if configuration.category != category.rawValue || configuration.mode != mode.rawValue
+      || configuration.categoryOptions != options
+    {
+      configuration.category = category.rawValue
+      configuration.mode = mode.rawValue
+      configuration.categoryOptions = options
+      LKRTCAudioSessionConfiguration.setWebRTC(configuration)
+    }
+    if !policy.prefersBluetoothHFP {
+      try clearPreferredHFP(rtc, preferredInputID: &preferredInputID)
+    } else if let input = session.availableInputs?.first(where: { $0.portType == .bluetoothHFP }),
+      !session.currentRoute.inputs.contains(where: { $0.portType == .bluetoothHFP }),
+      session.preferredInput?.uid != input.uid
+    {
+      try rtc.setPreferredInput(input)
+      preferredInputID = input.uid
+    }
+  }
+
+  private nonisolated static func clearPreferredHFP(
+    _ rtc: LKRTCAudioSession, preferredInputID: inout String?
+  ) throws {
+    if let uid = preferredInputID, rtc.session.preferredInput?.uid == uid {
+      // WebRTC's wrapper declares its argument nonnull. Clear through the
+      // underlying session while holding the same WebRTC configuration lock.
+      try rtc.session.setPreferredInput(nil)
+    }
+    preferredInputID = nil
+  }
+
+  private nonisolated static func deactivateAudio(preferredInputID: String?) {
+    var preferredInputID = preferredInputID
+    let rtc = LKRTCAudioSession.sharedInstance()
+    rtc.lockForConfiguration()
+    defer { rtc.unlockForConfiguration() }
+    try? clearPreferredHFP(rtc, preferredInputID: &preferredInputID)
+    try? rtc.setActive(false)
+  }
+
+  private func stopManagingAudio() {
+    for observer in audioObservers { NotificationCenter.default.removeObserver(observer) }
+    audioObservers.removeAll()
+    audioInterrupted = false
+    if ownsAudioActivation {
+      ownsAudioActivation = false
+      Self.deactivateAudio(preferredInputID: preferredHFPInputID)
+      preferredHFPInputID = nil
+    }
+    updateAudioRoute()
   }
 
   private func createOffer(
     peer: LKRTCPeerConnection,
     constraints: LKRTCMediaConstraints
   ) async throws -> LKRTCSessionDescription {
-    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<LKRTCSessionDescription, Error>) in
+    try await withCheckedThrowingContinuation {
+      (continuation: CheckedContinuation<LKRTCSessionDescription, Error>) in
       peer.offer(for: constraints) { description, error in
-        if let description { continuation.resume(returning: description) }
-        else { continuation.resume(throwing: error ?? RealtimeError.offerFailed) }
+        if let description {
+          continuation.resume(returning: description)
+        } else {
+          continuation.resume(throwing: error ?? RealtimeError.offerFailed)
+        }
       }
     }
   }
@@ -353,8 +647,7 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
   ) async throws {
     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
       peer.setLocalDescription(description) { error in
-        if let error { continuation.resume(throwing: error) }
-        else { continuation.resume() }
+        if let error { continuation.resume(throwing: error) } else { continuation.resume() }
       }
     }
   }
@@ -365,20 +658,20 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
   ) async throws {
     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
       peer.setRemoteDescription(description) { error in
-        if let error { continuation.resume(throwing: error) }
-        else { continuation.resume() }
+        if let error { continuation.resume(throwing: error) } else { continuation.resume() }
       }
     }
   }
 
   private func sendEvent(_ event: [String: Any]) {
     guard let dataChannel, dataChannel.readyState == .open,
-          let inner = try? JSONSerialization.data(withJSONObject: event),
-          let innerText = String(data: inner, encoding: .utf8),
-          let outer = try? JSONSerialization.data(withJSONObject: [
-            "type": "data_message",
-            "data": innerText,
-          ]) else { return }
+      let inner = try? JSONSerialization.data(withJSONObject: event),
+      let innerText = String(data: inner, encoding: .utf8),
+      let outer = try? JSONSerialization.data(withJSONObject: [
+        "type": "data_message",
+        "data": innerText,
+      ])
+    else { return }
     _ = dataChannel.sendData(LKRTCDataBuffer(data: outer, isBinary: false))
   }
 
@@ -386,13 +679,15 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
     guard var value = try? JSONSerialization.jsonObject(with: data) else { return }
     for _ in 0..<4 {
       if let text = value as? String, let nested = text.data(using: .utf8),
-         let decoded = try? JSONSerialization.jsonObject(with: nested) {
+        let decoded = try? JSONSerialization.jsonObject(with: nested)
+      {
         value = decoded
       } else if let envelope = value as? [String: Any],
-                envelope["type"] as? String == "data_message",
-                let nested = envelope["data"] as? String,
-                let nestedData = nested.data(using: .utf8),
-                let decoded = try? JSONSerialization.jsonObject(with: nestedData) {
+        envelope["type"] as? String == "data_message",
+        let nested = envelope["data"] as? String,
+        let nestedData = nested.data(using: .utf8),
+        let decoded = try? JSONSerialization.jsonObject(with: nestedData)
+      {
         value = decoded
       } else {
         break
@@ -418,14 +713,21 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
       }
     case "turn.done":
       if let turn = event["turn"] as? [String: Any],
-         let role = turn["role"] as? String,
-         let text = turn["transcript"] as? String {
-        if role == "user" { userTranscript = text; state = .thinking }
-        if role == "assistant" { assistantCaption = text; state = .listening }
+        let role = turn["role"] as? String,
+        let text = turn["transcript"] as? String
+      {
+        if role == "user" {
+          userTranscript = text
+          state = .thinking
+        }
+        if role == "assistant" {
+          assistantCaption = text
+          state = .listening
+        }
       }
     case "delegation.created":
       state = .thinking
-      handleDelegation(event)
+    // Wait for the sideband copy, which includes the sourced input transcript.
     case "user_transcription_text":
       let text = (payload["text"] ?? payload["transcript"]) as? String ?? userTranscript
       userTranscript = text
@@ -440,17 +742,18 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
     }
   }
 
-
   private func applyChatMessageDelta(
     event: [String: Any],
     payload: [String: Any]
   ) {
     let source = payload["type"] as? String == "chat_message_delta" ? payload : event
-    let delta = source["delta"] as? [String: Any]
+    let delta =
+      source["delta"] as? [String: Any]
       ?? (source["payload"] as? [String: Any])?["delta"] as? [String: Any]
       ?? [:]
     if let value = delta["v"] as? [String: Any],
-       let message = value["message"] as? [String: Any] {
+      let message = value["message"] as? [String: Any]
+    {
       let parts = (message["content"] as? [String: Any])?["parts"] as? [Any] ?? []
       var role = (message["author"] as? [String: Any])?["role"] as? String ?? ""
       if role != "user" && role != "assistant" {
@@ -472,11 +775,14 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
       streamingCaptionMessageId = message["id"] as? String ?? streamingCaptionMessageId
       streamingCaptionText = text
     } else if let operations = delta["v"] as? [[String: Any]],
-              !streamingCaptionRole.isEmpty {
+      !streamingCaptionRole.isEmpty
+    {
       for operation in operations
       where operation["o"] as? String == "append" {
         let path = operation["p"] as? String ?? ""
-        guard path.range(of: #"^/message/content/parts/\d+/text$"#, options: .regularExpression) != nil else {
+        guard
+          path.range(of: #"^/message/content/parts/\d+/text$"#, options: .regularExpression) != nil
+        else {
           continue
         }
         streamingCaptionText += operation["v"] as? String ?? ""
@@ -504,55 +810,75 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
     let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
     if !trimmed.hasPrefix("data:") && !trimmed.hasPrefix("event:") {
       guard let data = body.data(using: .utf8),
-            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return "" }
+        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+      else { return "" }
       return json["output_text"] as? String ?? ""
     }
     var output = ""
     for line in body.split(separator: "\n") where line.hasPrefix("data:") {
       let raw = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
       guard raw != "[DONE]", let data = raw.data(using: .utf8),
-            let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
-      if event["type"] as? String == "response.output_text.delta", let delta = event["delta"] as? String {
+        let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+      else { continue }
+      if event["type"] as? String == "response.output_text.delta",
+        let delta = event["delta"] as? String
+      {
         output += delta
       }
     }
     return output
   }
 
-  private static let realtimePrompt =
-    "You are GlassifAI, a calm, fast, eyes-free assistant for smart glasses. Keep speech concise, " +
-    "natural, and interruptible. Never pretend to see. Whenever the user refers to what they see, " +
-    "asks about an object, scene, sign, document, person, color, or location, delegate to the client " +
-    "for current visual context. Use the returned speakable context to answer naturally."
 }
 
 extension GlassifAIRealtimeSession: LKRTCPeerConnectionDelegate {
-  nonisolated func peerConnection(_ peerConnection: LKRTCPeerConnection, didChange stateChanged: LKRTCSignalingState) {}
-  nonisolated func peerConnection(_ peerConnection: LKRTCPeerConnection, didAdd stream: LKRTCMediaStream) {}
-  nonisolated func peerConnection(_ peerConnection: LKRTCPeerConnection, didRemove stream: LKRTCMediaStream) {}
+  nonisolated func peerConnection(
+    _ peerConnection: LKRTCPeerConnection, didChange stateChanged: LKRTCSignalingState
+  ) {}
+  nonisolated func peerConnection(
+    _ peerConnection: LKRTCPeerConnection, didAdd stream: LKRTCMediaStream
+  ) {}
+  nonisolated func peerConnection(
+    _ peerConnection: LKRTCPeerConnection, didRemove stream: LKRTCMediaStream
+  ) {}
   nonisolated func peerConnectionShouldNegotiate(_ peerConnection: LKRTCPeerConnection) {}
-  nonisolated func peerConnection(_ peerConnection: LKRTCPeerConnection, didChange newState: LKRTCIceConnectionState) {
+  nonisolated func peerConnection(
+    _ peerConnection: LKRTCPeerConnection, didChange newState: LKRTCIceConnectionState
+  ) {
     if newState == .failed {
       Task { @MainActor in
-        await tearDown()
+        guard peer === peerConnection else { return }
+        tearDown()
         state = .failed("The voice connection was interrupted. Tap to reconnect.")
       }
     }
   }
-  nonisolated func peerConnection(_ peerConnection: LKRTCPeerConnection, didChange newState: LKRTCIceGatheringState) {}
-  nonisolated func peerConnection(_ peerConnection: LKRTCPeerConnection, didGenerate candidate: LKRTCIceCandidate) {}
-  nonisolated func peerConnection(_ peerConnection: LKRTCPeerConnection, didRemove candidates: [LKRTCIceCandidate]) {}
-  nonisolated func peerConnection(_ peerConnection: LKRTCPeerConnection, didOpen dataChannel: LKRTCDataChannel) {}
+  nonisolated func peerConnection(
+    _ peerConnection: LKRTCPeerConnection, didChange newState: LKRTCIceGatheringState
+  ) {}
+  nonisolated func peerConnection(
+    _ peerConnection: LKRTCPeerConnection, didGenerate candidate: LKRTCIceCandidate
+  ) {}
+  nonisolated func peerConnection(
+    _ peerConnection: LKRTCPeerConnection, didRemove candidates: [LKRTCIceCandidate]
+  ) {}
+  nonisolated func peerConnection(
+    _ peerConnection: LKRTCPeerConnection, didOpen dataChannel: LKRTCDataChannel
+  ) {}
 }
 
 extension GlassifAIRealtimeSession: LKRTCDataChannelDelegate {
   nonisolated func dataChannelDidChangeState(_ dataChannel: LKRTCDataChannel) {}
-  nonisolated func dataChannel(_ dataChannel: LKRTCDataChannel, didReceiveMessageWith buffer: LKRTCDataBuffer) {
+  nonisolated func dataChannel(
+    _ dataChannel: LKRTCDataChannel, didReceiveMessageWith buffer: LKRTCDataBuffer
+  ) {
     let data = buffer.data
-    Task { @MainActor in handleDataChannelData(data) }
+    Task { @MainActor in
+      guard self.dataChannel === dataChannel else { return }
+      handleDataChannelData(data)
+    }
   }
 }
-
 
 private enum RealtimeError: LocalizedError {
   case peerCreationFailed

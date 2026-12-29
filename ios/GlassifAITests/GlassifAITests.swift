@@ -1,10 +1,8 @@
-/*
- * Copyright (c) Meta Platforms, Inc. and affiliates.
- * All rights reserved.
- *
- * This source code is licensed under the license found in the
- * LICENSE file in the root directory of this source tree.
- */
+// Copyright (c) Meta Platforms, Inc. and affiliates.
+// All rights reserved.
+//
+// This source code is licensed under the license found in the
+// LICENSE file in the root directory of this source tree.
 
 import Foundation
 import MWDATCamera
@@ -56,7 +54,8 @@ class ViewModelIntegrationTests: XCTestCase {
       return
     }
 
-    guard let videoURL = Bundle(for: type(of: self)).url(forResource: "plant", withExtension: "mp4") else {
+    guard let videoURL = Bundle(for: type(of: self)).url(forResource: "plant", withExtension: "mp4")
+    else {
       XCTFail("Could not find resource in test bundle")
       return
     }
@@ -84,15 +83,24 @@ class ViewModelIntegrationTests: XCTestCase {
     XCTAssertNotNil(viewModel.currentVideoFrame)
     XCTAssertTrue([.streaming, .waiting].contains(viewModel.streamingStatus))
 
-    // Stop streaming
-    viewModel.stopSession()
-
-    // Wait for session to stop
-    try await Task.sleep(nanoseconds: 1_000_000_000)
-
-    // Verify streaming stopped (allow for final states to be stopped or waiting)
+    // Stop only the camera and reopen it on the existing device session.
+    defer { viewModel.stopSession() }
+    let stopError = await viewModel.stopCapture()
+    XCTAssertNil(stopError)
     XCTAssertFalse(viewModel.isStreaming)
-    XCTAssertTrue([.stopped, .waiting].contains(viewModel.streamingStatus))
+    XCTAssertEqual(viewModel.streamingStatus, .stopped)
+    XCTAssertFalse(viewModel.hasReceivedFirstFrame)
+    XCTAssertNil(viewModel.currentVideoFrame)
+
+    let restartError = await viewModel.startCapture(id: UUID(), isCurrent: { true })
+    XCTAssertNil(restartError)
+    let deadline = ContinuousClock.now + .seconds(10)
+    while !viewModel.hasReceivedFirstFrame, ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    XCTAssertTrue(viewModel.isStreaming)
+    XCTAssertTrue(viewModel.hasReceivedFirstFrame)
+    XCTAssertNotNil(viewModel.currentVideoFrame)
   }
 
   // MARK: - Photo Capture Flow Tests
@@ -103,12 +111,14 @@ class ViewModelIntegrationTests: XCTestCase {
       return
     }
 
-    guard let videoURL = Bundle(for: type(of: self)).url(forResource: "plant", withExtension: "mp4") else {
+    guard let videoURL = Bundle(for: type(of: self)).url(forResource: "plant", withExtension: "mp4")
+    else {
       XCTFail("Could not find resource in test bundle")
       return
     }
 
-    guard let imageURL = Bundle(for: type(of: self)).url(forResource: "plant", withExtension: "png") else {
+    guard let imageURL = Bundle(for: type(of: self)).url(forResource: "plant", withExtension: "png")
+    else {
       XCTFail("Could not find resource in test bundle")
       return
     }

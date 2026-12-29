@@ -55,7 +55,7 @@ struct GlassesSetupContent: View {
         .padding(.vertical, 12)
       }
       Section("Before connecting") {
-        Label("Pair your glasses in the Meta AI app", systemImage: "eyeglasses")
+        Label("Pair your glasses in the Meta AI app", image: .irisGlasses)
         Label("Keep your glasses open and near your iPhone", systemImage: "iphone")
         Label(
           "Enable Developer Mode in Meta AI for this development build",
@@ -73,7 +73,7 @@ struct GlassesSetupContent: View {
       }
       Section {
         Text(
-          "Meta AI opens to approve registration and camera access. Voice conversations start from GlassifAI after setup."
+          "Meta AI opens to approve registration and camera access. Voice conversations start from Iris after setup."
         )
         .font(.subheadline)
         .foregroundStyle(.secondary)
@@ -83,7 +83,7 @@ struct GlassesSetupContent: View {
       VStack(spacing: 12) {
         Button(action: onConnect) {
           Label(
-            isRegistering ? "Connecting glasses…" : "Connect glasses", systemImage: "eyeglasses"
+            isRegistering ? "Connecting glasses…" : "Connect glasses", image: .irisGlasses
           )
           .frame(maxWidth: .infinity, minHeight: 44)
         }

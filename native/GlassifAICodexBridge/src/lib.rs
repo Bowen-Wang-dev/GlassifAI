@@ -50,40 +50,64 @@ enum SidebandCommand {
     Close,
 }
 
-static SIDEBAND: LazyLock<StdMutex<Option<tokio::sync::mpsc::UnboundedSender<SidebandCommand>>>> =
-    LazyLock::new(|| StdMutex::new(None));
-static SIDEBAND_STATUS: LazyLock<StdMutex<String>> =
-    LazyLock::new(|| StdMutex::new("idle".to_string()));
-static SIDEBAND_EVENTS: LazyLock<StdMutex<VecDeque<String>>> =
-    LazyLock::new(|| StdMutex::new(VecDeque::new()));
+#[derive(Default)]
+struct Sideband {
+    call: Option<uuid::Uuid>,
+    sender: Option<tokio::sync::mpsc::UnboundedSender<SidebandCommand>>,
+    status: String,
+    events: VecDeque<String>,
+}
 
-fn set_sideband_status(status: impl Into<String>) {
-    if let Ok(mut current) = SIDEBAND_STATUS.lock() {
-        *current = status.into();
+impl Sideband {
+    fn reset(&mut self, call: Option<uuid::Uuid>, status: &str) {
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.send(SidebandCommand::Close);
+        }
+        self.call = call;
+        self.status = status.into();
+        self.events.clear();
+    }
+
+    fn update(&mut self, call: uuid::Uuid, update: impl FnOnce(&mut Self)) -> bool {
+        if self.call != Some(call) {
+            return false;
+        }
+        update(self);
+        true
     }
 }
 
-fn enqueue_sideband_event(event: String) {
-    if let Ok(mut events) = SIDEBAND_EVENTS.lock() {
-        events.push_back(event);
-    }
+static SIDEBAND: LazyLock<StdMutex<Sideband>> = LazyLock::new(|| {
+    StdMutex::new(Sideband {
+        status: "idle".into(),
+        ..Sideband::default()
+    })
+});
+
+fn update_sideband(call: uuid::Uuid, update: impl FnOnce(&mut Sideband)) -> bool {
+    SIDEBAND
+        .lock()
+        .is_ok_and(|mut sideband| sideband.update(call, update))
+}
+
+fn set_sideband_status(call: uuid::Uuid, status: impl Into<String>) {
+    update_sideband(call, |sideband| sideband.status = status.into());
+}
+
+fn enqueue_sideband_event(call: uuid::Uuid, event: String) {
+    update_sideband(call, |sideband| sideband.events.push_back(event));
 }
 
 fn spawn_sideband(
+    call: uuid::Uuid,
     provider: Provider,
     config: RealtimeSessionConfig,
     call_id: String,
     headers: HeaderMap,
 ) {
-    set_sideband_status("connecting");
-    if let Ok(mut events) = SIDEBAND_EVENTS.lock() {
-        events.clear();
-    }
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    if let Ok(mut slot) = SIDEBAND.lock() {
-        if let Some(previous) = slot.replace(tx) {
-            let _ = previous.send(SidebandCommand::Close);
-        }
+    if !update_sideband(call, |sideband| sideband.sender = Some(tx)) {
+        return;
     }
     thread::spawn(move || {
         let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -92,7 +116,7 @@ fn spawn_sideband(
         {
             Ok(runtime) => runtime,
             Err(error) => {
-                set_sideband_status(format!("runtime failed: {error}"));
+                set_sideband_status(call, format!("runtime failed: {error}"));
                 return;
             }
         };
@@ -109,11 +133,11 @@ fn spawn_sideband(
                 .await
             {
                 Ok(connection) => {
-                    set_sideband_status("connected");
+                    set_sideband_status(call, "connected");
                     connection
                 }
                 Err(error) => {
-                    set_sideband_status(format!("connect failed: {error}"));
+                    set_sideband_status(call, format!("connect failed: {error}"));
                     return;
                 }
             };
@@ -126,9 +150,9 @@ fn spawn_sideband(
                     command = rx.recv() => match command {
                         Some(SidebandCommand::Complete { handoff_id, text }) => {
                             match writer.send_conversation_function_call_output(handoff_id, text).await {
-                                Ok(()) => set_sideband_status("delegation sent"),
+                                Ok(()) => set_sideband_status(call, "delegation sent"),
                                 Err(error) => {
-                                    set_sideband_status(format!("send failed: {error}"));
+                                    set_sideband_status(call, format!("send failed: {error}"));
                                     break;
                                 }
                             }
@@ -136,8 +160,14 @@ fn spawn_sideband(
                         Some(SidebandCommand::Close) | None => break,
                     },
                     event = events.next_event() => match event {
+                        Ok(Some(RealtimeEvent::InputTranscriptDone(turn))) => {
+                            enqueue_sideband_event(call, json!({
+                                "type": "user_turn.completed",
+                                "transcript": turn.text,
+                            }).to_string());
+                        }
                         Ok(Some(RealtimeEvent::HandoffRequested(handoff))) => {
-                            enqueue_sideband_event(json!({
+                            enqueue_sideband_event(call, json!({
                                 "type": "delegation.created",
                                 "item": {
                                     "type": "delegation",
@@ -149,18 +179,18 @@ fn spawn_sideband(
                                     }],
                                 },
                             }).to_string());
-                            set_sideband_status("delegation received");
+                            set_sideband_status(call, "delegation received");
                         }
                         Ok(Some(RealtimeEvent::Error(error))) => {
-                            set_sideband_status(format!("server error: {error}"));
+                            set_sideband_status(call, format!("server error: {error}"));
                         }
                         Ok(Some(_)) => {}
                         Ok(None) => {
-                            set_sideband_status("server closed");
+                            set_sideband_status(call, "server closed");
                             break;
                         }
                         Err(error) => {
-                            set_sideband_status(format!("receive failed: {error}"));
+                            set_sideband_status(call, format!("receive failed: {error}"));
                             break;
                         }
                     },
@@ -170,7 +200,12 @@ fn spawn_sideband(
     });
 }
 
-fn bridge_call(access_token: &str, account_id: &str, sdp: &str) -> serde_json::Value {
+fn bridge_call(
+    call: uuid::Uuid,
+    access_token: &str,
+    account_id: &str,
+    sdp: &str,
+) -> serde_json::Value {
     let mut headers = HeaderMap::new();
     headers.insert("openai-alpha", HeaderValue::from_static("quicksilver=v2"));
     headers.insert("originator", HeaderValue::from_static("codex_cli_rs"));
@@ -206,7 +241,7 @@ fn bridge_call(access_token: &str, account_id: &str, sdp: &str) -> serde_json::V
         account_id: account_id.to_string(),
     });
     let config = RealtimeSessionConfig {
-        instructions: "You are GlassifAI, a concise and interruptible smart-glasses assistant. Never claim to see without current visual context. Whenever the user asks what they see, refers to an object, sign, screen, color, document, or scene, create a client delegation for current visual context, wait for the returned speakable context, then answer naturally.".to_string(),
+        instructions: "You are Iris, a concise and interruptible smart-glasses assistant. Never claim to see without current visual context. Whenever the user asks what they see, refers to an object, sign, screen, color, document, or scene, create a client delegation for current visual context, wait for the returned speakable context, then answer naturally. For a direct camera or vision on/off command, create a client delegation with the exact user utterance as the input transcript. This includes Turn on the camera, Turn off the camera, Enable vision, Disable vision, 打开摄像头, 关闭摄像头, 开启视觉, and 关闭视觉. Wait for the client result before saying whether it succeeded. Report failures in the user’s language. Never delegate a discussion of camera controls as a device command.".to_string(),
         initial_items: Vec::new(),
         delegation_ack_filler: Some(true),
         model: Some("gpt-live-1-boulder-alpha".to_string()),
@@ -235,6 +270,7 @@ fn bridge_call(access_token: &str, account_id: &str, sdp: &str) -> serde_json::V
     match result {
         Ok(response) => {
             spawn_sideband(
+                call,
                 sideband_provider,
                 sideband_config,
                 response.call_id.clone(),
@@ -260,7 +296,11 @@ pub unsafe extern "C" fn glassifai_codex_realtime_start(
     let access_token = unsafe { CStr::from_ptr(access_token) }.to_string_lossy();
     let account_id = unsafe { CStr::from_ptr(account_id) }.to_string_lossy();
     let sdp = unsafe { CStr::from_ptr(sdp) }.to_string_lossy();
-    let output = bridge_call(&access_token, &account_id, &sdp).to_string();
+    let call = uuid::Uuid::new_v4();
+    if let Ok(mut sideband) = SIDEBAND.lock() {
+        sideband.reset(Some(call), "connecting");
+    }
+    let output = bridge_call(call, &access_token, &account_id, &sdp).to_string();
     CString::new(output)
         .unwrap_or_else(|_| CString::new(r#"{"ok":false,"error":"encoding"}"#).expect("literal"))
         .into_raw()
@@ -282,7 +322,7 @@ pub unsafe extern "C" fn glassifai_codex_delegation_complete(
     let Ok(slot) = SIDEBAND.lock() else {
         return false;
     };
-    slot.as_ref().is_some_and(|sender| {
+    slot.sender.as_ref().is_some_and(|sender| {
         sender
             .send(SidebandCommand::Complete { handoff_id, text })
             .is_ok()
@@ -291,19 +331,17 @@ pub unsafe extern "C" fn glassifai_codex_delegation_complete(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn glassifai_codex_realtime_close() {
-    if let Ok(mut slot) = SIDEBAND.lock()
-        && let Some(sender) = slot.take()
-    {
-        let _ = sender.send(SidebandCommand::Close);
+    if let Ok(mut sideband) = SIDEBAND.lock() {
+        sideband.reset(None, "idle");
     }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn glassifai_codex_next_sideband_event() -> *mut c_char {
-    let event = SIDEBAND_EVENTS
+    let event = SIDEBAND
         .lock()
         .ok()
-        .and_then(|mut events| events.pop_front());
+        .and_then(|mut sideband| sideband.events.pop_front());
     let Some(event) = event else {
         return null_mut();
     };
@@ -314,9 +352,9 @@ pub extern "C" fn glassifai_codex_next_sideband_event() -> *mut c_char {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn glassifai_codex_sideband_status() -> *mut c_char {
-    let status = SIDEBAND_STATUS
+    let status = SIDEBAND
         .lock()
-        .map(|status| status.clone())
+        .map(|sideband| sideband.status.clone())
         .unwrap_or_else(|_| "status unavailable".to_string());
     CString::new(status)
         .unwrap_or_else(|_| CString::new("status encoding failed").expect("literal"))
@@ -327,5 +365,31 @@ pub extern "C" fn glassifai_codex_sideband_status() -> *mut c_char {
 pub unsafe extern "C" fn glassifai_codex_string_free(value: *mut c_char) {
     if !value.is_null() {
         drop(unsafe { CString::from_raw(value) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_call_cannot_publish_transcripts_or_replace_status() {
+        let mut sideband = Sideband::default();
+        let old = uuid::Uuid::new_v4();
+        let current = uuid::Uuid::new_v4();
+        sideband.reset(Some(old), "connecting");
+        assert!(sideband.update(old, |state| state.events.push_back("old transcript".into())));
+
+        sideband.reset(Some(current), "connected");
+        assert!(!sideband.update(old, |state| state.status = "receive failed".into()));
+        assert!(!sideband.update(old, |state| {
+            state.events.push_back("late transcript".into())
+        }));
+        assert!(sideband.events.is_empty());
+        assert_eq!(sideband.status, "connected");
+
+        sideband.reset(None, "idle");
+        assert!(!sideband.update(current, |state| state.status = "connected".into()));
+        assert_eq!(sideband.status, "idle");
     }
 }

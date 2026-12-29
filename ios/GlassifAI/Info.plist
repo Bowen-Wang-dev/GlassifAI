@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>GlassifAI</string>
+	<string>Iris</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -13,7 +13,7 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>GlassifAI</string>
+	<string>Iris</string>
 	<key>CFBundlePackageType</key>
 	<string>$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
 	<key>CFBundleShortVersionString</key>
@@ -58,11 +58,11 @@
 		<string>external-accessory</string>
 	</array>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>GlassifAI uses Bluetooth to receive camera frames from your Meta glasses.</string>
+	<string>Iris uses Bluetooth to receive camera frames from your Meta glasses.</string>
 	<key>NSBluetoothPeripheralUsageDescription</key>
-	<string>GlassifAI uses the glasses connection while you ask ChatGPT about what you see.</string>
+	<string>Iris uses the glasses connection while you ask ChatGPT about what you see.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>GlassifAI uses the local network to receive the camera stream from your Meta glasses over Wi-Fi.</string>
+	<string>Iris uses the local network to receive the camera stream from your Meta glasses over Wi-Fi.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_bonjour._tcp</string>
@@ -73,9 +73,9 @@
 	</array>
 	<!-- End required section for Device Access Toolkit Apps -->
 	<key>NSCameraUsageDescription</key>
-	<string>GlassifAI uses the iPhone camera as an optional visual source for ChatGPT.</string>
+	<string>Iris uses the iPhone camera as an optional visual source for ChatGPT.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>GlassifAI uses the microphone for your live ChatGPT voice conversation.</string>
+	<string>Iris uses the microphone for your live ChatGPT voice conversation.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

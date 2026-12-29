@@ -100,7 +100,7 @@ struct AccessCodeView: View {
         .padding(24)
         .frame(maxWidth: .infinity)
       }
-      .navigationTitle("GlassifAI")
+      .navigationTitle("Iris")
       .navigationBarTitleDisplayMode(.inline)
     }
   }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 1 source membership, scope and added-file hygiene checks; no Apple build."""
+"""Phase 2 source membership, scope and added-file hygiene checks; no Apple build."""
 import argparse
 import json
 import plistlib
@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-BASE = "589612c136d6c623ea6e446904a2c4aaa24e5e10"
+BASE = "2f15061c02d42086be032a85be875dfa7851ce21"
 
 
 def git(*args):
@@ -16,7 +16,7 @@ def git(*args):
 
 
 def changed_files(base):
-    return sorted(set(git("diff", "--name-only", base).decode().splitlines()
+    return sorted(set(git("diff", "--name-only", "--diff-filter=ACMRT", base).decode().splitlines()
                       + git("ls-files", "--others", "--exclude-standard").decode().splitlines()))
 
 
@@ -65,7 +65,7 @@ def parse_openstep(source):
 
 def check_project():
     ios = ROOT / "ios"
-    project = parse_openstep((ios / "GlassifAI.xcodeproj/project.pbxproj").read_text())
+    project = parse_openstep((ios / "Iris.xcodeproj/project.pbxproj").read_text())
     objects = project["objects"]
     project_object = objects[project["rootObject"]]
     paths = {}
@@ -103,14 +103,18 @@ def check_project():
         membership[target["name"]] = sources
     app = set((ios / "GlassifAI").rglob("*.swift"))
     tests = set((ios / "GlassifAITests").rglob("*.swift"))
-    assert {p.resolve() for p in app} == membership["GlassifAI"], "App source membership mismatch"
+    assert {p.resolve() for p in app} == membership["Iris"], "App source membership mismatch"
     assert {p.resolve() for p in tests} == membership["GlassifAITests"], "Test source membership mismatch"
-    for path in (ios / "GlassifAI/Info.plist", ios / "GlassifAI/GlassifAI.entitlements"):
-        plistlib.loads(path.read_bytes())
+    info = plistlib.loads((ios / "GlassifAI/Info.plist").read_bytes())
+    assert info["CFBundleDisplayName"] == "Iris"
+    previous_info = plistlib.loads(git("show", f"{BASE}:ios/GlassifAI/Info.plist"))
+    assert info["CFBundleURLTypes"] == previous_info["CFBundleURLTypes"]
+    assert info["MWDAT"] == previous_info["MWDAT"]
+    plistlib.loads((ios / "GlassifAI/GlassifAI.entitlements").read_bytes())
     for path in ios.rglob("*.xcscheme"):
         import xml.etree.ElementTree as ET
         ET.parse(path)
-    pins = json.loads((ios / "GlassifAI.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved").read_text())
+    pins = json.loads((ios / "Iris.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved").read_text())
     versions = {p["identity"]: p["state"]["version"] for p in pins["pins"]}
     assert versions == {"meta-wearables-dat-ios": "1.2.0", "webrtc-xcframework": "144.7559.11"}
     configurations = [o for o in objects.values() if o["isa"] == "XCBuildConfiguration"]
@@ -120,28 +124,37 @@ def check_project():
 
 def check_scope(base, changed):
     allowed = {
-        "ios/GlassifAI/GlassifAIApp.swift",
-        "ios/GlassifAI/Runtime/GlassifAIExperienceView.swift",
+        "README.md", "CONTRIBUTING.md", "docs/BUILDING.md", "docs/IRIS_DEVICE_ACCEPTANCE.md",
+        "ios/Iris.xcodeproj/project.pbxproj",
+        "ios/Iris.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",
+        "ios/Iris.xcodeproj/xcshareddata/xcschemes/Iris.xcscheme",
+        "ios/GlassifAI/Info.plist", "ios/GlassifAI/GlassifAIApp.swift",
         "ios/GlassifAI/Runtime/GlassifAITheme.swift",
         "ios/GlassifAI/Runtime/ChatGPTAccountView.swift",
+        "ios/GlassifAI/Settings/SettingsView.swift", "ios/GlassifAI/Views/HomeScreenView.swift",
+        "ios/GlassifAI/Assets.xcassets/AppIcon.appiconset/Contents.json",
+        "ios/GlassifAI/Assets.xcassets/AppIcon.appiconset/Iris-AppIcon.png",
+        "ios/GlassifAI/Assets.xcassets/IrisGlasses.imageset/Contents.json",
+        "ios/GlassifAI/Assets.xcassets/IrisGlasses.imageset/IrisGlasses.svg",
+        "ios/GlassifAI/Assets.xcassets/IrisRobot.imageset/Contents.json",
+        "ios/GlassifAI/Assets.xcassets/IrisRobot.imageset/IrisRobot.svg",
+        "ios/GlassifAI/Runtime/CameraControls.swift",
         "ios/GlassifAI/Runtime/ConversationComponents.swift",
-        "ios/GlassifAI/Runtime/ConversationPresentation.swift",
+        "ios/GlassifAI/Runtime/GlassifAICamera.swift",
+        "ios/GlassifAI/Runtime/GlassifAIExperienceView.swift",
+        "ios/GlassifAI/Runtime/GlassifAIRealtimeSession.swift",
+        "ios/GlassifAI/Runtime/PhoneAudioOutput.swift",
         "ios/GlassifAI/Runtime/VideoPreviewView.swift",
-        "ios/GlassifAI/Settings/SettingsView.swift",
-        "ios/GlassifAI/Views/HomeScreenView.swift",
         "ios/GlassifAI/Views/StreamSessionView.swift",
-        "ios/GlassifAITests/ConversationPresentationTests.swift",
+        "ios/GlassifAI/ViewModels/StreamSessionViewModel.swift",
+        "ios/GlassifAITests/CameraControlTests.swift",
+        "ios/GlassifAITests/GlassifAITests.swift",
+        "native/GlassifAICodexBridge/src/lib.rs",
         "scripts/check-ui.sh", "scripts/validation/check-project.py",
-        "scripts/validation/PresentationTestRunner.swift", "MACOS_HANDOFF.md",
+        "scripts/validation/PresentationTestRunner.swift", "MACOS_HANDOFF_PHASE2.md",
     }
-    assert set(changed) <= allowed, f"Phase 1 scope exceeded: {set(changed) - allowed}"
-    stream_path = "ios/GlassifAI/Views/StreamSessionView.swift"
-    original = git("show", f"{base}:{stream_path}").decode()
-    current = (ROOT / stream_path).read_text()
-    binding_start = current.index("          glassesSDKAvailable:")
-    binding_end = current.index("          voice: voice,", binding_start)
-    assert current[:binding_start] + current[binding_end:] == original, "Stream lifecycle or original bindings changed"
-    print("PASS: UI-only file allowlist and byte-for-byte unchanged StreamSessionView lifecycle. Core, configuration, dependencies, identity and registration callbacks unchanged.")
+    assert set(changed) <= allowed, f"Phase 2 scope exceeded: {set(changed) - allowed}"
+    print("PASS: Phase 2 and Iris UI file allowlist.")
 
 
 def check_hygiene(changed):
@@ -156,6 +169,9 @@ def check_hygiene(changed):
         path = ROOT / name
         assert path.suffix not in {".p12", ".mobileprovision", ".ipa", ".o", ".pyc"}, f"Unexpected artifact: {name}"
         assert not any(x in path.parts for x in ("DerivedData", "__pycache__", ".build", "target", ".cache")), f"Unexpected cache: {name}"
+        if path.suffix == ".png":
+            assert path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"), f"Invalid PNG: {name}"
+            continue
         text = path.read_text()
         for label, pattern in patterns.items():
             assert re.search(pattern, text) is None, f"Potential {label} in {name}; inspect locally, never log the matched value"
@@ -169,8 +185,7 @@ def main():
     args = parser.parse_args()
     changed = changed_files(args.base)
     if args.list_swift:
-        # The stream adapter retains original lifecycle formatting verbatim.
-        print("\n".join(p for p in changed if p.endswith(".swift") and not p.endswith("/StreamSessionView.swift")))
+        print("\n".join(p for p in changed if p.endswith(".swift")))
         return
     check_project()
     check_scope(args.base, changed)

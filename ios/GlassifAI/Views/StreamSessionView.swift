@@ -1,3 +1,5 @@
+import AVFoundation
+import Combine
 import MWDATCore
 import SwiftUI
 import UIKit
@@ -7,33 +9,15 @@ struct StreamSessionView: View {
   @StateObject private var viewModel: StreamSessionViewModel
   @StateObject private var voice = GlassifAIRealtimeSession()
   @StateObject private var camera = GlassifAICamera()
-  @AppStorage(CaptureSource.defaultsKey) private var captureSourceRaw = CaptureSource.iPhoneCamera.rawValue
-  @State private var glassesAutoStarted = false
+  @AppStorage(CaptureSource.defaultsKey) private var captureSourceRaw = CaptureSource.iPhoneCamera
+    .rawValue
+  @State private var cameraControls = CameraControls()
   @State private var glassesRegistered = false
   @State private var gestures = GlassesGestureInterpreter()
   @Environment(\.scenePhase) private var scenePhase
 
   private var captureSource: CaptureSource {
     CaptureSource(rawValue: captureSourceRaw) ?? .iPhoneCamera
-  }
-
-  private var glassesPlaceholder: (title: String, caption: String) {
-    switch viewModel.glassesIssue {
-    case .sdkUnavailable:
-      ("Glasses unavailable", "Use the iPhone camera or try again on a supported device.")
-    case .permissionNeeded:
-      ("Permission needed", "Allow camera access for GlassifAI in the Meta AI app.")
-    case .localNetworkPermissionNeeded:
-      ("Local network access needed", "Allow Local Network access for GlassifAI in iPhone Settings.")
-    case .glassesUpdateNeeded:
-      ("Glasses update needed", "Check for glasses and Device Access Toolkit updates in the Meta AI app.")
-    case .hingesClosed:
-      ("Glasses folded", "Open the hinges to begin seeing through your glasses.")
-    case .reconnecting:
-      ("Reconnecting", "GlassifAI will show your view as soon as the glasses wake up.")
-    case nil:
-      ("Waiting for glasses", "Open your glasses and keep them near your iPhone.")
-    }
   }
 
   init(wearables: WearablesInterface?, wearablesVM: WearablesViewModel?) {
@@ -44,46 +28,46 @@ struct StreamSessionView: View {
   var body: some View {
     Group {
       if captureSource == .glasses,
-         let wearablesViewModel,
-         wearablesViewModel.registrationState != .registered,
-         !glassesRegistered,
-         !wearablesViewModel.hasMockDevice {
+        let wearablesViewModel,
+        wearablesViewModel.registrationState != .registered,
+        !glassesRegistered,
+        !wearablesViewModel.hasMockDevice
+      {
         HomeScreenView(viewModel: wearablesViewModel) {
           glassesRegistered = true
-          glassesAutoStarted = false
-          Task { await activateCaptureSource() }
         }
       } else {
         GlassifAIExperienceView(
           captureSource: captureSource,
           glassesImage: viewModel.currentVideoFrame,
-          glassesPlaceholder: glassesPlaceholder,
-          glassesSDKAvailable: wearablesViewModel != nil,
           glassesStatus: viewModel.hasActiveDevice
             ? (viewModel.streamingStatus == .streaming ? "Connected" : "Available")
             : (wearablesViewModel == nil ? "Unavailable on this device" : "Not connected"),
-          glassesVideoIsLive: viewModel.streamingStatus == .streaming &&
-            viewModel.currentVideoFrame != nil && viewModel.glassesIssue == nil,
+          glassesVideoIsLive: viewModel.streamingStatus == .streaming
+            && viewModel.currentVideoFrame != nil,
           glassesNeedSystemSettings: viewModel.glassesIssue == .localNetworkPermissionNeeded,
           voice: voice,
-          camera: camera)
+          camera: camera,
+          cameraControls: cameraControls)
       }
     }
     .task {
-      camera.onVisionJPEG = { jpeg in voice.submitVisionJPEG(jpeg) }
-      viewModel.onVisionJPEG = { jpeg in voice.submitVisionJPEG(jpeg) }
+      bindCameraControls()
+      cameraControls.setBackground(scenePhase == .background)
+      cameraControls.select(captureSource)
+      voice.selectAudioSource(captureSource)
+      voice.refreshAudioRoute()
       glassesRegistered =
-        wearablesViewModel?.registrationState == .registered ||
-        wearablesViewModel?.hasMockDevice == true
-      await activateCaptureSource()
+        wearablesViewModel?.registrationState == .registered
+        || wearablesViewModel?.hasMockDevice == true
     }
     .onChange(of: captureSourceRaw) { _, _ in
-      glassesAutoStarted = false
       gestures.reset()
-      Task {
-        await voice.stop()
-        await activateCaptureSource()
-      }
+      cameraControls.select(captureSource)
+      voice.selectAudioSource(captureSource)
+    }
+    .onChange(of: cameraControls.wantsCamera) { _, enabled in
+      if !enabled { gestures.reset() }
     }
     .onChange(of: voice.isActive) { _, isActive in
       gestures.reset()
@@ -92,63 +76,109 @@ struct StreamSessionView: View {
       }
     }
     .onChange(of: viewModel.cameraStreamState) { _, state in
-      guard captureSource == .glasses, voice.isActive, let state else { return }
-      switch gestures.receive(state) {
-      case .toggleMicrophoneMute:
-        voice.toggleMicrophoneMuted()
-      case .endCall:
-        Task { await voice.stop() }
-      case nil:
-        break
+      guard captureSource == .glasses, cameraControls.wantsCamera, voice.isActive, let state else {
+        return
       }
-    }
-    .onChange(of: viewModel.hasActiveDevice) { _, available in
-      guard available, captureSource == .glasses, !viewModel.isStreaming else { return }
-      Task { await activateCaptureSource() }
+      // DAT reports a generic stream stop for both user gestures and hardware
+      // failures. Only the pause/resume signal is safe to use during a call.
+      if gestures.receive(state) == .toggleMicrophoneMute {
+        voice.toggleMicrophoneMuted()
+      }
     }
     .onChange(of: scenePhase) { _, phase in
-      guard phase == .active, captureSource == .glasses else { return }
-      glassesAutoStarted = false
-      Task { await activateCaptureSource() }
+      cameraControls.setBackground(phase == .background)
+      guard phase == .active else { return }
+      if cameraControls.wantsCamera, captureSource == .iPhoneCamera,
+        AVCaptureDevice.authorizationStatus(for: .video) != .authorized
+      {
+        cameraControls.captureFailed(
+          .iPhoneCamera, id: nil, message: "Allow Camera access in iPhone Settings.")
+      }
+      voice.refreshAudioRoute()
     }
-    .onDisappear {
-      viewModel.stopSession()
-      Task {
-        await voice.stop()
-        await camera.stop()
+    .onReceive(
+      NotificationCenter.default.publisher(
+        for: AVCaptureSession.runtimeErrorNotification,
+        object: camera.captureSession
+      )
+      .compactMap { [camera] _ in camera.captureGeneration }
+      .receive(on: RunLoop.main)
+    ) { id in
+      cameraControls.captureFailed(
+        .iPhoneCamera, id: id, message: "The iPhone camera stopped. Turn it on to try again.")
+    }
+    .onReceive(
+      NotificationCenter.default.publisher(
+        for: AVCaptureSession.wasInterruptedNotification,
+        object: camera.captureSession
+      )
+      .compactMap { [camera] _ in camera.captureGeneration }
+      .receive(on: RunLoop.main)
+    ) { id in
+      if camera.captureSession.isInterrupted {
+        cameraControls.captureFailed(
+          .iPhoneCamera, id: id,
+          message: "The iPhone camera was interrupted. Turn it on to try again.")
       }
     }
-    .alert("Camera unavailable", isPresented: $viewModel.showError) {
-      Button("OK") { viewModel.dismissError() }
-    } message: {
-      Text(viewModel.errorMessage)
+    .onReceive(
+      NotificationCenter.default.publisher(
+        for: AVCaptureSession.didStopRunningNotification,
+        object: camera.captureSession
+      )
+      .compactMap { [camera] _ in camera.captureGeneration }
+      .receive(on: RunLoop.main)
+    ) { id in
+      if cameraControls.state == .on, !camera.captureSession.isRunning {
+        cameraControls.captureFailed(
+          .iPhoneCamera, id: id, message: "The iPhone camera stopped. Turn it on to try again.")
+      }
+    }
+    .onDisappear {
+      cameraControls.request(false)
+      Task { await voice.stop() }
     }
   }
 
-  private func activateCaptureSource() async {
-    if captureSource == .iPhoneCamera {
-      glassesAutoStarted = false
-      viewModel.stopSession()
-      await camera.start()
-      return
-    }
-
-    await camera.stop()
-    guard let wearablesViewModel,
-          wearablesViewModel.registrationState == .registered ||
-            glassesRegistered ||
-            wearablesViewModel.hasMockDevice else { return }
-    guard !glassesAutoStarted, !viewModel.isStreaming else { return }
-    glassesAutoStarted = true
-    for _ in 0..<20 {
-      guard captureSource == .glasses, !Task.isCancelled else { break }
-      await viewModel.handleStartStreaming()
-      if viewModel.isStreaming || viewModel.glassesIssue == .glassesUpdateNeeded ||
-        viewModel.glassesIssue == .permissionNeeded || viewModel.glassesIssue == .localNetworkPermissionNeeded {
-        break
+  private func bindCameraControls() {
+    let controls = cameraControls
+    controls.start = { [weak controls, weak camera, weak viewModel] source, id in
+      guard let controls else { return "Camera controls are unavailable." }
+      let isCurrent = { [weak controls] in controls?.allowsCapture(source, id: id) == true }
+      switch source {
+      case .iPhoneCamera:
+        guard let camera else { return "The iPhone camera is unavailable." }
+        return await camera.start(id: id, isCurrent: isCurrent)
+      case .glasses:
+        guard let viewModel else { return "The glasses camera is unavailable." }
+        return await viewModel.startCapture(id: id, isCurrent: isCurrent)
       }
-      try? await Task.sleep(nanoseconds: 3_000_000_000)
     }
-    glassesAutoStarted = false
+    controls.stop = { [camera, viewModel] source in
+      switch source {
+      case .iPhoneCamera: return await camera.stop()
+      case .glasses: return await viewModel.stopCapture()
+      }
+    }
+    controls.invalidateVision = { [weak camera, weak voice] in
+      camera?.invalidateFrames()
+      voice?.clearVision()
+    }
+    let submitFrame: (Data, UUID) -> Void = { [weak controls, weak voice] jpeg, id in
+      guard controls?.acceptsFrame(id) == true else { return }
+      voice?.submitVisionJPEG(jpeg)
+    }
+    camera.onVisionJPEG = submitFrame
+    viewModel.onVisionJPEG = submitFrame
+    viewModel.onCaptureFailure = { [weak controls] id, message in
+      controls?.captureFailed(.glasses, id: id, message: message)
+    }
+    viewModel.onStreamPaused = { [weak controls] in controls?.setPaused($0, id: $1) }
+    voice.onCameraCommand = { [weak controls] command in
+      guard let controls else {
+        return .failure(.init(message: "Camera controls are unavailable."))
+      }
+      return await controls.setEnabled(command.enabled)
+    }
   }
 }
