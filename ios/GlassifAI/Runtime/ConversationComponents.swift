@@ -52,12 +52,25 @@ struct ConversationActions: View {
   let cameraStatus: String
   var phoneOutput: Binding<PhoneAudioOutput>? = nil
   var actualAudioOutput = ""
-  let onCall: () -> Void
+  let onCall: (_ shouldStart: Bool) async -> Void
   let onMicrophone: () -> Void
   let onInterrupt: () -> Void
   @Environment(\.dynamicTypeSize) private var typeSize
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var showsInCallActions = false
+  @State private var pendingCallChange: CallChange?
+
+  private struct CallChange {
+    let id = UUID()
+    let shouldStart: Bool
+  }
+
+  private var showsInCallActions: Bool {
+    pendingCallChange?.shouldStart ?? presentation.isActive
+  }
+
+  private var callAnimation: Animation {
+    .easeInOut(duration: reduceMotion ? 0.22 : 0.32)
+  }
 
   var body: some View {
     ZStack(alignment: .bottom) {
@@ -65,22 +78,51 @@ struct ConversationActions: View {
         readyActions.padding(.horizontal, 20)
       }
       .opacity(showsInCallActions ? 0 : 1)
-      .allowsHitTesting(!presentation.isActive)
-      .accessibilityHidden(presentation.isActive)
+      .offset(y: !reduceMotion && showsInCallActions ? 8 : 0)
+      .allowsHitTesting(!showsInCallActions)
+      .accessibilityHidden(showsInCallActions)
 
       NativeActionGroup {
         inCallActions
       }
       .opacity(showsInCallActions ? 1 : 0)
-      .allowsHitTesting(presentation.isActive)
-      .accessibilityHidden(!presentation.isActive)
+      .offset(y: !reduceMotion && !showsInCallActions ? 8 : 0)
+      .allowsHitTesting(showsInCallActions)
+      .accessibilityHidden(!showsInCallActions)
     }
-    .onChange(of: presentation.isActive, initial: true) { previous, active in
-      let animation = reduceMotion || previous == active ? nil : Animation.easeInOut(duration: 0.2)
-      withAnimation(animation) { showsInCallActions = active }
+    .animation(callAnimation, value: showsInCallActions)
+    .disabled(pendingCallChange != nil)
+    .onChange(of: presentation.isActive) { _, active in
+      if pendingCallChange?.shouldStart == active { pendingCallChange = nil }
     }
-    .frame(height: presentation.isActive ? 68 : nil, alignment: .bottom)
+    .onDisappear { pendingCallChange = nil }
+    .frame(height: presentation.isActive && showsInCallActions ? 68 : nil, alignment: .bottom)
     .controlSize(.large)
+  }
+
+  private func changeCall(shouldStart: Bool) {
+    guard pendingCallChange == nil else { return }
+    let change = CallChange(shouldStart: shouldStart)
+    if shouldStart {
+      // Native setup runs off the main actor, so it can overlap the animation.
+      withAnimation(callAnimation) { pendingCallChange = change }
+      performCallChange(change)
+    } else {
+      // Native teardown can still block rendering. Finish the exit animation first.
+      withAnimation(callAnimation) {
+        pendingCallChange = change
+      } completion: {
+        performCallChange(change)
+      }
+    }
+  }
+
+  private func performCallChange(_ change: CallChange) {
+    Task { @MainActor in
+      guard pendingCallChange?.id == change.id else { return }
+      await onCall(change.shouldStart)
+      if pendingCallChange?.id == change.id { pendingCallChange = nil }
+    }
   }
 
   private var inCallActions: some View {
@@ -119,7 +161,9 @@ struct ConversationActions: View {
   }
 
   private var callAction: some View {
-    Button(action: onCall) {
+    Button {
+      changeCall(shouldStart: true)
+    } label: {
       Group {
         if typeSize.isAccessibilitySize {
           Text(accessibleSizeCallTitle)
@@ -163,7 +207,9 @@ struct ConversationActions: View {
   }
 
   private func endAction(diameter: CGFloat) -> some View {
-    Button(action: onCall) {
+    Button {
+      changeCall(shouldStart: false)
+    } label: {
       Image(systemName: "phone.down.fill")
         .frame(width: diameter, height: diameter)
     }
@@ -275,7 +321,7 @@ struct ConversationActions: View {
           ConversationActions(
             presentation: presentation, camera: camera, cameraStatus: "Camera off",
             phoneOutput: $phoneOutput, actualAudioOutput: "Speaker",
-            onCall: {}, onMicrophone: {}, onInterrupt: {}
+            onCall: { _ in }, onMicrophone: {}, onInterrupt: {}
           )
           .padding(.vertical, 12).background(Color(uiColor: .systemBackground))
         }

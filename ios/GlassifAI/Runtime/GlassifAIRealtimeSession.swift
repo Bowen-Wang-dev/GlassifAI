@@ -55,6 +55,7 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
 
   func start() async {
     guard !isActive else { return }
+    let startedAt = ContinuousClock.now
     audioPolicy.phoneOutput = .speaker
     let id = UUID()
     sessionID = id
@@ -74,27 +75,42 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
       pendingPreparation = preparation
       try await preparation.value
       guard sessionID == id, let peer, let channel = dataChannel else { return }
+      let preparedAt = ContinuousClock.now
 
       let offer = try await createOffer(peer: peer, constraints: Self.offerConstraints())
       guard self.peer === peer else { return }
       try await setLocalDescription(offer, peer: peer)
       for _ in 0..<25 where peer.iceGatheringState != .complete {
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        guard self.peer === peer else { return }
+        try await Task.sleep(for: .milliseconds(100))
       }
       guard self.peer === peer else { return }
       let localSDP = peer.localDescription?.sdp ?? offer.sdp
+      let offerReadyAt = ContinuousClock.now
       let answerSDP = try await createDirectRealtimeCall(sdp: localSDP, sessionID: id)
       guard self.peer === peer else { return }
+      let answerReceivedAt = ContinuousClock.now
       let answer = LKRTCSessionDescription(type: .answer, sdp: answerSDP)
       try await setRemoteDescription(answer, peer: peer)
 
       for _ in 0..<100 where channel.readyState != .open {
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        guard self.peer === peer else { return }
+        try await Task.sleep(for: .milliseconds(100))
       }
       guard self.peer === peer else { return }
       guard channel.readyState == .open else { throw RealtimeError.connectionTimedOut }
       state = .listening
       startSidebandEventLoop()
+      #if DEBUG
+      let connectedAt = ContinuousClock.now
+      NSLog(
+        "[Iris] Connection timings (seconds) total=%@ setup=%@ offer=%@ signaling=%@ channel=%@",
+        String(describing: startedAt.duration(to: connectedAt)),
+        String(describing: startedAt.duration(to: preparedAt)),
+        String(describing: preparedAt.duration(to: offerReadyAt)),
+        String(describing: offerReadyAt.duration(to: answerReceivedAt)),
+        String(describing: answerReceivedAt.duration(to: connectedAt)))
+      #endif
     } catch {
       guard sessionID == id else { return }
       tearDown()
@@ -157,7 +173,8 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
     let configuration = LKRTCConfiguration()
     configuration.sdpSemantics = .unifiedPlan
     configuration.bundlePolicy = .maxBundle
-    configuration.continualGatheringPolicy = .gatherContinually
+    // Signaling sends one offer with the gathered candidates and has no trickle path.
+    configuration.continualGatheringPolicy = .gatherOnce
     guard
       let peer = factory.peerConnection(
         with: configuration,
