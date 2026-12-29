@@ -116,13 +116,12 @@ struct GlassifAIExperienceView: View {
           cameraStatus: videoStatus,
           phoneOutput: captureSource == .iPhoneCamera ? phoneOutput : nil,
           actualAudioOutput: voice.audioRoute.output,
-          onCall: {
-            Task {
-              if voice.isActive {
-                await voice.stop()
-              } else {
-                await voice.start()
-              }
+          onCall: { shouldStart in
+            guard voice.isActive != shouldStart else { return }
+            if shouldStart {
+              await voice.start()
+            } else {
+              await voice.stop()
             }
           },
           onMicrophone: { voice.toggleMicrophoneMuted() },
