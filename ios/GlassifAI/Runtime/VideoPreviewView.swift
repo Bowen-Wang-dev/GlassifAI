@@ -44,39 +44,61 @@ struct VideoPreviewView: View {
   let status: String
   let detail: String?
   let needsSystemSettings: Bool
-  @Environment(\.dismiss) private var dismiss
+  let onClose: () -> Void
+  @AccessibilityFocusState private var closeFocused: Bool
 
   var body: some View {
-    NavigationStack {
-      ScrollView {
-        VStack(alignment: .leading, spacing: 20) {
-          VideoFrameView(
-            source: source, camera: camera, glassesImage: glassesImage,
-            isLive: isLive, isExpanded: true
-          )
-          .aspectRatio(0.75, contentMode: .fit)
-          .clipShape(RoundedRectangle(cornerRadius: 16))
-          .accessibilityElement(children: .ignore)
-          .accessibilityLabel("\(source.label) camera preview. \(status)")
-          .accessibilityAddTraits(.isImage)
-          Label(status, systemImage: isLive ? "video.fill" : "video.slash")
+    VStack(spacing: 0) {
+      HStack(spacing: 12) {
+        Text("Video preview")
+          .font(.headline)
+          .accessibilityAddTraits(.isHeader)
+        Spacer(minLength: 0)
+        Button(action: onClose) {
+          Text("Done")
             .font(.headline)
-          if let detail { Text(detail).foregroundStyle(.secondary) }
-          if needsSystemSettings { OpenSystemSettingsButton() }
-          Text("Visual questions use the selected camera source.")
-            .font(.footnote)
-            .foregroundStyle(.secondary)
+            .frame(minWidth: 44, minHeight: 44)
         }
-        .frame(maxWidth: 520)
-        .padding(20)
-        .frame(maxWidth: .infinity)
+        .accessibilityFocused($closeFocused)
       }
-      .navigationTitle("Video preview")
-      .navigationBarTitleDisplayMode(.inline)
-      .toolbar {
-        ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+      .padding(.horizontal, 16)
+      .padding(.vertical, 4)
+
+      Divider()
+
+      GeometryReader { geometry in
+        ScrollView {
+          VStack(alignment: .leading, spacing: 12) {
+            let previewHeight = min((geometry.size.width - 32) / 0.75, max(80, geometry.size.height - 104))
+            VideoFrameView(
+              source: source, camera: camera, glassesImage: glassesImage,
+              isLive: isLive, isExpanded: true
+            )
+            .frame(width: max(1, previewHeight * 0.75), height: max(1, previewHeight))
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .frame(maxWidth: .infinity)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(source.label) camera preview. \(status)")
+            .accessibilityAddTraits(.isImage)
+            Label(status, systemImage: isLive ? "video.fill" : "video.slash")
+              .font(.headline)
+            if let detail { Text(detail).foregroundStyle(.secondary) }
+            if needsSystemSettings { OpenSystemSettingsButton() }
+            Text("Visual questions use the selected camera source.")
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+          }
+          .padding(16)
+          .frame(maxWidth: .infinity, alignment: .leading)
+        }
       }
     }
+    .background(Color(uiColor: .systemBackground), in: RoundedRectangle(cornerRadius: 24))
+    .clipShape(RoundedRectangle(cornerRadius: 24))
+    .shadow(color: .black.opacity(0.2), radius: 20, y: 8)
+    .accessibilityAddTraits(.isModal)
+    .accessibilityAction(.escape, onClose)
+    .onAppear { closeFocused = true }
   }
 }
 
@@ -85,14 +107,14 @@ struct VideoPreviewView: View {
     VideoPreviewView(
       source: .glasses, camera: nil, glassesImage: nil, isLive: false,
       status: "Waiting for glasses", detail: "Open your glasses and keep them near your iPhone.",
-      needsSystemSettings: false)
+      needsSystemSettings: false, onClose: {})
   }
   #Preview("Camera permission · Dark") {
     VideoPreviewView(
       source: .iPhoneCamera, camera: nil, glassesImage: nil, isLive: false,
       status: "Camera access needed",
       detail: "Allow Camera access for Iris in iPhone Settings.",
-      needsSystemSettings: true
+      needsSystemSettings: true, onClose: {}
     ).preferredColorScheme(.dark)
   }
 #endif

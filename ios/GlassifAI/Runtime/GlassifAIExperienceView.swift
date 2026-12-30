@@ -13,12 +13,16 @@ struct GlassifAIExperienceView: View {
   @ObservedObject var camera: GlassifAICamera
   @State private var auth = ChatGPTAuthSession.shared
   @State private var showSettings = false
-  @State private var showVideo = false
+  @State private var videoRowCenterY: CGFloat?
+  @State private var videoPreviewOriginY: CGFloat?
   @State private var microphonePermission = ConversationPresentation.MicrophonePermission
     .undetermined
   let cameraControls: CameraControls
   @State private var cameraAccessDenied = false
   @Environment(\.scenePhase) private var scenePhase
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  private static let previewCoordinateSpace = "experience"
 
   private var presentation: ConversationPresentation {
     let phase: ConversationPresentation.Phase
@@ -133,13 +137,10 @@ struct GlassifAIExperienceView: View {
         .background(Color(uiColor: .systemBackground))
       }
     }
+    .accessibilityHidden(videoPreviewOriginY != nil)
+    .overlay { videoPreviewOverlay }
+    .coordinateSpace(name: Self.previewCoordinateSpace)
     .sheet(isPresented: $showSettings) { SettingsView() }
-    .sheet(isPresented: $showVideo) {
-      VideoPreviewView(
-        source: captureSource, camera: camera,
-        glassesImage: glassesImage, isLive: videoIsLive, status: videoStatus,
-        detail: videoDetail, needsSystemSettings: needsSystemSettings)
-    }
     .sensoryFeedback(trigger: voice.state) { _, state in
       switch state {
       case .listening: .success
@@ -199,7 +200,9 @@ struct GlassifAIExperienceView: View {
 
   private var videoPreviewButton: some View {
     Button {
-      showVideo = true
+      withAnimation(.easeInOut(duration: 0.3)) {
+        videoPreviewOriginY = videoRowCenterY
+      }
     } label: {
       HStack(spacing: 16) {
         VideoFrameView(
@@ -219,9 +222,61 @@ struct GlassifAIExperienceView: View {
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
+    .onGeometryChange(for: CGFloat.self) { geometry in
+      geometry.frame(in: .named(Self.previewCoordinateSpace)).midY
+    } action: { centerY in
+      videoRowCenterY = centerY
+    }
     .accessibilityElement(children: .ignore)
     .accessibilityLabel("Open video preview. \(videoStatus)")
     .accessibilityHint("Expands the current camera view")
+  }
+
+  private var videoPreviewOverlay: some View {
+    GeometryReader { geometry in
+      ZStack {
+        if videoPreviewOriginY != nil {
+          Color.black.opacity(0.35)
+            .ignoresSafeArea()
+            .onTapGesture(perform: closeVideoPreview)
+            .accessibilityHidden(true)
+            .transition(.opacity)
+            .zIndex(1)
+        }
+
+        if let originY = videoPreviewOriginY {
+          let margin: CGFloat = 16
+          let width = min(520, max(1, geometry.size.width - 2 * margin))
+          let height = min(620, max(1, geometry.size.height - 2 * margin))
+          let minCenterY = margin + height / 2
+          let maxCenterY = geometry.size.height - minCenterY
+          let centerY = min(max(originY, minCenterY), maxCenterY)
+          // Keep the scale pivot on the row even when the panel must move to fit.
+          let anchorY = min(1, max(0, 0.5 + (originY - centerY) / height))
+
+          VideoPreviewView(
+            source: captureSource, camera: camera,
+            glassesImage: glassesImage, isLive: videoIsLive, status: videoStatus,
+            detail: videoDetail, needsSystemSettings: needsSystemSettings,
+            onClose: closeVideoPreview
+          )
+          .frame(width: width, height: height)
+          .transition(
+            reduceMotion ? .opacity : .scale(scale: 0.08, anchor: .init(x: 0.5, y: anchorY))
+              .combined(with: .opacity)
+          )
+          .offset(y: centerY - geometry.size.height / 2)
+          .zIndex(2)
+        }
+      }
+      .frame(width: geometry.size.width, height: geometry.size.height)
+    }
+  }
+
+  private func closeVideoPreview() {
+    withAnimation(.easeInOut(duration: 0.3)) {
+      videoPreviewOriginY = nil
+    }
   }
 
   /// The realtime session owns route policy and publishes the actual ports.
