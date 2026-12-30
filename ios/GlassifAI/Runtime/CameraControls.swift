@@ -19,7 +19,7 @@ final class CameraControls {
   @ObservationIgnored private var capture: (source: CaptureSource, id: UUID)?
   @ObservationIgnored private var worker: Task<Void, Never>?
   @ObservationIgnored private var failure: String?
-  @ObservationIgnored private var phoneInBackground = false
+  @ObservationIgnored private(set) var inBackground = false
 
   var needsStopRetry: Bool {
     guard case .failed = state else { return false }
@@ -32,9 +32,16 @@ final class CameraControls {
     request(false)
   }
 
-  func setBackground(_ background: Bool) {
-    phoneInBackground = background
-    if background, source == .iPhoneCamera, wantsCamera { request(false) }
+  func setBackground(_ background: Bool, callConnected: Bool = false) {
+    let changed = background != inBackground
+    inBackground = background
+    guard wantsCamera else { return }
+    if background && (source != .glasses || !callConnected || (state != .on && state != .paused)) {
+      request(false)
+    } else if changed {
+      // Keep the live stream, but require a frame received on this side of the transition.
+      invalidateVision?()
+    }
   }
 
   func captureFailed(_ source: CaptureSource, id: UUID?, message: String) {
@@ -61,8 +68,8 @@ final class CameraControls {
   }
 
   func request(_ enabled: Bool, failure: String? = nil) {
-    if enabled, source == .iPhoneCamera, phoneInBackground {
-      request(false, failure: "Return to Iris to turn on the iPhone camera.")
+    if enabled, !wantsCamera, inBackground {
+      request(false, failure: "Return to Iris to turn on the camera.")
       return
     }
     if enabled == wantsCamera, failure == nil,
@@ -164,7 +171,8 @@ enum CameraVoiceCommand: Equatable {
 struct VisionFrameCache {
   private(set) var generation = UUID()
   private var jpeg: Data?
-  private var receivedAt: Date?
+  private(set) var receivedAt: Date?
+  var inBackground = false
 
   @discardableResult
   mutating func submit(_ jpeg: Data, at date: Date = Date()) -> Bool {
@@ -181,7 +189,8 @@ struct VisionFrameCache {
   }
 
   func freshJPEG(at date: Date = Date()) -> Data? {
-    guard let receivedAt, date.timeIntervalSince(receivedAt) <= 10 else { return nil }
+    guard let receivedAt, (0...(inBackground ? 3.0 : 10.0)).contains(date.timeIntervalSince(receivedAt))
+    else { return nil }
     return jpeg
   }
 }

@@ -1,3 +1,4 @@
+import AVFoundation
 import MWDATCore
 import MWDATMockDevice
 import UIKit
@@ -99,6 +100,144 @@ final class ForegroundVisionTests: XCTestCase {
     XCTAssertEqual(replies.count, 2)
     XCTAssertEqual(replies.last?.id, "vision-2")
     XCTAssertTrue(replies.last?.text.hasPrefix("No fresh camera frame") == true)
+  }
+
+  // AVAssetReader supplies actual compressed HEVC samples. Only the lifecycle,
+  // camera driver and HTTP/voice endpoints are simulated.
+  func testHEVCBackgroundFrameReachesDelegationAndUnlockResumesPreview() async throws {
+    let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "plant", withExtension: "mp4"))
+    let asset = AVURLAsset(url: url)
+    let tracks = try await asset.loadTracks(withMediaType: .video)
+    let reader = try AVAssetReader(asset: asset)
+    let output = AVAssetReaderTrackOutput(track: try XCTUnwrap(tracks.first), outputSettings: nil)
+    reader.add(output)
+    XCTAssertTrue(reader.startReading())
+    defer { reader.cancelReading() }
+    func sample() throws -> CMSampleBuffer {
+      while let sample = output.copyNextSampleBuffer() {
+        guard let format = sample.formatDescription else { continue }
+        XCTAssertEqual(CMFormatDescriptionGetMediaSubType(format), kCMVideoCodecType_HEVC)
+        XCTAssertNil(sample.imageBuffer)
+        return sample
+      }
+      throw NSError(domain: "Missing HEVC sample", code: 1)
+    }
+
+    let voice = GlassifAIRealtimeSession()
+    let controls = CameraControls()
+    let stream = StreamSessionViewModel(wearables: nil)
+    StreamSessionView.bindCameraControls(controls, camera: GlassifAICamera(), viewModel: stream, voice: voice)
+    var stopped = 0
+    var captureID: UUID?
+    controls.start = { _, id in captureID = id; return nil }
+    controls.stop = { _ in stopped += 1; return nil }
+    var images: [Data] = []
+    var answers: [String] = []
+    voice.beginVisionReplay(.init(
+      credentials: {
+        (.init(accessToken: "test", refreshToken: nil, idToken: nil,
+          accountId: "test", expiresAt: nil), ["vision-test"])
+      },
+      performRequest: { request in
+        let body = try XCTUnwrap(request.httpBody)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let turns = try XCTUnwrap(payload["input"] as? [[String: Any]])
+        let content = try XCTUnwrap(turns.first?["content"] as? [[String: String]])
+        let url = try XCTUnwrap(content.first { $0["type"] == "input_image" }?["image_url"])
+        images.append(try XCTUnwrap(Data(base64Encoded: String(url.dropFirst("data:image/jpeg;base64,".count)))))
+        let response = try XCTUnwrap(HTTPURLResponse(
+          url: try XCTUnwrap(request.url), statusCode: 200, httpVersion: nil, headerFields: nil))
+        return (Data("data: {\"type\":\"response.output_text.delta\",\"delta\":\"plant\"}\n\n".utf8), response)
+      },
+      completeDelegation: { _, result in answers.append(result); return true }))
+    controls.select(.glasses)
+    _ = await controls.setEnabled(true)
+    let id = try XCTUnwrap(captureID)
+    func ask(_ name: String) async {
+      await voice.replaySidebandEvent(delegation(id: name, question: "What is here?"), handoffID: name)
+    }
+    func feed(background: Bool) async throws -> Data {
+      let finished = expectation(description: "New HEVC frame")
+      var delivered: Data?
+      stream.frames.submit(try sample()) { preview, jpeg, date, diagnostics in
+        XCTAssertEqual(preview == nil, background)
+        if let jpeg {
+          delivered = jpeg
+          stream.onVisionJPEG?(jpeg, id, diagnostics, date)
+        }
+        finished.fulfill()
+      }
+      await fulfillment(of: [finished], timeout: 3)
+      return try XCTUnwrap(delivered)
+    }
+
+    let a = try await feed(background: false)
+    // Hold the main actor through the transition so the old delivery is still queued.
+    let late = try sample()
+    stream.frames.submit(late) { _, _, _, _ in XCTFail("Pre-lock delivery crossed into background") }
+    controls.setBackground(true, callConnected: voice.callConnected)
+    stream.frames.submit(late) { _, _, _, _ in XCTFail("Duplicate PTS refreshed the cache") }
+    XCTAssertEqual(controls.state, .on)
+    await ask("before-first-background-frame")
+    XCTAssertTrue(images.isEmpty)
+    XCTAssertTrue(answers.last?.hasPrefix("No fresh camera frame") == true)
+    let b = try await feed(background: true)
+    XCTAssertNotEqual(a, b)
+    await ask("background")
+    XCTAssertEqual(images, [b])
+    XCTAssertEqual(answers.last, "plant")
+    controls.setBackground(false)
+    await ask("before-first-foreground-frame")
+    XCTAssertEqual(images.count, 1)
+    let c = try await feed(background: false)
+    await ask("unlocked")
+    XCTAssertEqual(images, [b, c])
+    controls.setBackground(true, callConnected: voice.callConnected)
+    _ = try await feed(background: true)
+    await voice.stop()
+    XCTAssertFalse(controls.acceptsFrame(id))
+    XCTAssertFalse(controls.wantsCamera)
+    _ = await controls.setEnabled(false)
+    XCTAssertEqual(stopped, 1)
+    XCTAssertEqual(controls.state, .off)
+    XCTAssertFalse(voice.callConnected)
+  }
+
+  func testGlassesRequireConnectedCallAndCannotStartInBackground() async throws {
+    let controls = CameraControls()
+    controls.select(.glasses)
+    var starts = 0
+    var stops = 0
+    controls.start = { _, _ in starts += 1; return nil }
+    controls.stop = { _ in stops += 1; return nil }
+    _ = await controls.setEnabled(true)
+    controls.setBackground(true, callConnected: false)
+    _ = await controls.setEnabled(false)
+    XCTAssertEqual(stops, 1)
+    _ = await controls.setEnabled(true)
+    XCTAssertFalse(controls.wantsCamera)
+    controls.setBackground(false)
+    XCTAssertEqual(starts, 1)
+    _ = await controls.setEnabled(true)
+    controls.setBackground(true, callConnected: true)
+    _ = await controls.setEnabled(false)
+    _ = await controls.setEnabled(true)
+    XCTAssertFalse(controls.wantsCamera)
+    XCTAssertEqual(stops, 2)
+    XCTAssertEqual(starts, 2)
+  }
+
+  func testBackgroundAgeStartsAtReceiptAndForegroundKeepsItsLimit() {
+    let now = Date()
+    var cache = VisionFrameCache()
+    cache.inBackground = true
+    cache.submit(Data([1]), at: now)
+    XCTAssertNotNil(cache.freshJPEG(at: now.addingTimeInterval(2)))
+    XCTAssertNil(cache.freshJPEG(at: now.addingTimeInterval(3.1)))
+    cache.clear()
+    cache.inBackground = false
+    cache.submit(Data([2]), at: now)
+    XCTAssertEqual(cache.freshJPEG(at: now.addingTimeInterval(9)), Data([2]))
   }
 
   private func turn(role: String, transcript: String) throws -> Data {

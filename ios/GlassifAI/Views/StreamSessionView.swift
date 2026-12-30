@@ -53,7 +53,7 @@ struct StreamSessionView: View {
     }
     .task {
       Self.bindCameraControls(cameraControls, camera: camera, viewModel: viewModel, voice: voice)
-      cameraControls.setBackground(scenePhase == .background)
+      cameraControls.setBackground(scenePhase == .background, callConnected: voice.callConnected)
       cameraControls.select(captureSource)
       voice.selectAudioSource(captureSource)
       voice.refreshAudioRoute()
@@ -92,7 +92,9 @@ struct StreamSessionView: View {
       case .background: voice.recordVisionScene(.background)
       @unknown default: break
       }
-      cameraControls.setBackground(phase == .background)
+      if phase == .active || phase == .background {
+        cameraControls.setBackground(phase == .background, callConnected: voice.callConnected)
+      }
       guard phase == .active else { return }
       if cameraControls.wantsCamera, captureSource == .iPhoneCamera,
         AVCaptureDevice.authorizationStatus(for: .video) != .authorized
@@ -169,18 +171,25 @@ struct StreamSessionView: View {
       case .glasses: return await viewModel.stopCapture()
       }
     }
-    controls.invalidateVision = { [weak camera, weak voice] in
+    voice.onCallEnded = { [weak controls] in controls?.request(false) }
+    controls.invalidateVision = { [weak camera, weak voice, weak controls, weak viewModel] in
+      if controls?.source == .glasses, controls?.wantsCamera == false {
+        VisionDiagnostics.record(.stopRequested, in: .glasses, session: VisionDiagnostics.currentSession)
+      }
+      let background = controls?.inBackground == true
+      viewModel?.invalidateFrames(inBackground: background)
       camera?.invalidateFrames()
-      voice?.clearVision()
+      voice?.clearVision(inBackground: background)
     }
-    let submitFrame: (Data, UUID, UUID?) -> Void = { [weak controls, weak voice] jpeg, id, diagnostics in
+    let submitFrame: (Data, UUID, UUID?, Date) -> Void = {
+      [weak controls, weak voice] jpeg, id, diagnostics, receivedAt in
       guard controls?.acceptsFrame(id) == true else {
         VisionDiagnostics.record(.frameInvalidated, in: .cache, session: diagnostics)
         return
       }
-      voice?.submitVisionJPEG(jpeg, diagnostics: diagnostics)
+      voice?.submitVisionJPEG(jpeg, diagnostics: diagnostics, at: receivedAt)
     }
-    camera.onVisionJPEG = submitFrame
+    camera.onVisionJPEG = { submitFrame($0, $1, $2, Date()) }
     viewModel.onVisionJPEG = submitFrame
     viewModel.onCaptureFailure = { [weak controls] id, message in
       controls?.captureFailed(.glasses, id: id, message: message)

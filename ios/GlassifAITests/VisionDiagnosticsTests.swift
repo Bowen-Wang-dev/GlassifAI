@@ -51,6 +51,14 @@ final class VisionDiagnosticsTests: XCTestCase {
     XCTAssertEqual(report.stages["request.httpStarted"]?.totalBytes, 900)
     XCTAssertEqual(report.stages["request.completed"]?.maxDurationMilliseconds, 150)
     XCTAssertEqual(report.sceneTransitions.map(\.state), ["active", "background"])
+    XCTAssertEqual(report.sceneTransitions.first?.stages["glasses.received"]?.count, 2)
+    let background = try XCTUnwrap(report.sceneTransitions.last)
+    XCTAssertNil(background.stages["glasses.received"])
+    XCTAssertEqual(background.stages["cache.cached"]?.count, 2)
+    XCTAssertEqual(background.requests.map(\.event), [
+      "request.requested", "request.noFreshFrame", "request.httpStarted", "request.completed",
+    ])
+    XCTAssertEqual(background.requests[2].cachedAtMilliseconds, background.stages["cache.cached"]?.lastMilliseconds)
     let times = report.sceneTransitions.map(\.milliseconds)
     XCTAssertEqual(times, times.sorted())
     XCTAssertLessThanOrEqual(try XCTUnwrap(times.last), report.elapsedMilliseconds)
@@ -100,6 +108,7 @@ final class VisionDiagnosticsTests: XCTestCase {
 
   private struct Stage: Decodable {
     let count: Int
+    let lastMilliseconds: Int?
     let lastWidth: Int?
     let lastHeight: Int?
     let lastPTSOffsetMilliseconds: Double?
@@ -108,6 +117,12 @@ final class VisionDiagnosticsTests: XCTestCase {
   }
 
   private struct SceneTransition: Decodable {
+    struct Request: Decodable {
+      let event: String
+      let cachedAtMilliseconds: Int?
+    }
+    let stages: [String: Stage]
+    let requests: [Request]
     let state: String
     let milliseconds: Int
   }

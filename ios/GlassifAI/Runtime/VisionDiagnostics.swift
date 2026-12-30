@@ -12,6 +12,8 @@ enum VisionDiagnostics {
   enum Event: String {
     case active, inactive, background
     case received, droppedBeforeProcessing, missingBuffer
+    case requestedHEVC, streaming, streamPaused, streamStopped, staleFrame, waitingForSync
+    case streamError, sessionPaused, sessionStopped, stopRequested
     case decodeSubmitted, decoded, decodeFailed
     case rendered, renderFailed
     case jpegThrottled, jpegEncoded, jpegFailed, jpegOversize
@@ -80,12 +82,25 @@ enum VisionDiagnostics {
       guard let start = report?.startedAt, report?.id == session else { return }
       let elapsed = milliseconds(start.duration(to: .now))
       let key = source.rawValue + "." + event.rawValue
-      report?.stages[key, default: Stage()].record(count, at: elapsed, sample: sample())
+      let value = sample()
+      report?.stages[key, default: Stage()].record(count, at: elapsed, sample: value)
       if source == .lifecycle, let transition = SceneTransition(event: event, milliseconds: elapsed) {
         if (report?.sceneTransitions.count ?? 0) < 100 {
           report?.sceneTransitions.append(transition)
         } else {
           report?.omittedSceneTransitions += 1
+        }
+      } else if let index = report?.sceneTransitions.indices.last, report?.omittedSceneTransitions == 0 {
+        report?.sceneTransitions[index].stages[key, default: Stage()].record(
+          count, at: elapsed, sample: value)
+        if source == .request || event == .delegationReplyQueued || event == .delegationReplyFailed {
+          let cachedAt = report?.stages["cache.cached"]?.lastMilliseconds
+          if (report?.sceneTransitions[index].requests.count ?? 0) < 100 {
+            report?.sceneTransitions[index].requests.append(
+              RequestEvent(milliseconds: elapsed, event: key, statusCode: value.statusCode,
+                cachedAtMilliseconds: event == .httpStarted ? cachedAt : nil,
+                frameAgeMilliseconds: event == .httpStarted ? value.durationMilliseconds : nil))
+          }
         }
       }
     }
@@ -148,7 +163,17 @@ enum VisionDiagnostics {
     let omittedSceneTransitions: Int
   }
 
+  private struct RequestEvent: Encodable, Sendable {
+    let milliseconds: Int
+    let event: String
+    let statusCode: Int?
+    let cachedAtMilliseconds: Int?
+    let frameAgeMilliseconds: Int?
+  }
+
   private struct SceneTransition: Encodable, Sendable {
+    var stages: [String: Stage] = [:]
+    var requests: [RequestEvent] = []
     let state: String
     let milliseconds: Int
 

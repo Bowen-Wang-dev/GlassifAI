@@ -26,6 +26,14 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
   var phoneOutput: PhoneAudioOutput { audioPolicy.phoneOutput }
   var onCameraCommand: ((CameraVoiceCommand) async -> Result<Bool, CameraControlError>)?
 
+  var onCallEnded: (() -> Void)?
+  var callConnected: Bool {
+    #if DEBUG
+    if visionReplay != nil { return isActive && state != .connecting }
+    #endif
+    return isActive && state != .connecting && dataChannel?.readyState == .open
+  }
+
   var isActive: Bool {
     switch state {
     case .connecting, .listening, .thinking, .speaking: true
@@ -269,12 +277,13 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
     VisionDiagnostics.record(event, in: .lifecycle, session: sessionID)
   }
 
-  func submitVisionJPEG(_ jpeg: Data, diagnostics: UUID?) {
-    let cached = visionCache.submit(jpeg)
+  func submitVisionJPEG(_ jpeg: Data, diagnostics: UUID?, at date: Date = Date()) {
+    let cached = visionCache.submit(jpeg, at: date)
     VisionDiagnostics.record(cached ? .cached : .jpegOversize, in: .cache, session: diagnostics)
   }
 
-  func clearVision() {
+  func clearVision(inBackground: Bool = false) {
+    visionCache.inBackground = inBackground
     visionCache.clear()
     VisionDiagnostics.record(.cacheInvalidated, in: .cache, session: sessionID)
     let requests = visionTasks
@@ -497,7 +506,9 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
     let requestBody = try makeVisionBody(jpeg: jpeg, question: question, model: model)
     request.httpBody = requestBody
     VisionDiagnostics.record(
-      .httpStarted, in: .request, session: diagnostics, sample: .init(bytes: requestBody.count))
+      .httpStarted, in: .request, session: diagnostics, sample: .init(
+        bytes: requestBody.count,
+        durationMilliseconds: visionCache.receivedAt.map { Int(Date().timeIntervalSince($0) * 1_000) }))
     outcome = .httpFailed
     let (data, response) = try await performVisionRequest(request)
     guard let http = response as? HTTPURLResponse else { throw RealtimeError.visionFailed }
@@ -556,14 +567,20 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
     ])
   }
 
+  private func endCameraUse() {
+    onCallEnded?()
+    visionCache.clear()
+  }
+
   private func tearDown() {
     VisionDiagnostics.record(.cancelled, in: .request, session: sessionID, count: visionTasks.count)
-    VisionDiagnostics.finish(sessionID)
-    sessionID = UUID()
     for task in visionTasks.values { task.cancel() }
     visionTasks.removeAll()
     for task in cameraCommandTasks.values { task.cancel() }
     cameraCommandTasks.removeAll()
+    endCameraUse()
+    VisionDiagnostics.finish(sessionID)
+    sessionID = UUID()
     handledHandoffs.removeAll()
     cameraVoiceAuthorization = .init()
     sidebandEventTask?.cancel()
@@ -851,6 +868,7 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
     case "live_captioning_text":
       assistantCaption = (payload["text"] ?? payload["transcript"]) as? String ?? assistantCaption
     case "error":
+      endCameraUse()
       state = .failed((event["message"] as? String) ?? "ChatGPT Live reported an error.")
     case "goodbye", "close_ready":
       Task { await stop() }
@@ -918,7 +936,9 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
     case "listening", "listening_intently", "connected", "idle": state = .listening
     case "thinking": state = .thinking
     case "speaking": state = .speaking
-    case "halted": state = .disconnected
+    case "halted":
+      endCameraUse()
+      state = .disconnected
     default: break
     }
   }
@@ -962,7 +982,7 @@ extension GlassifAIRealtimeSession: LKRTCPeerConnectionDelegate {
   nonisolated func peerConnection(
     _ peerConnection: LKRTCPeerConnection, didChange newState: LKRTCIceConnectionState
   ) {
-    if newState == .failed {
+    if newState == .failed || newState == .closed {
       Task { @MainActor in
         guard peer === peerConnection else { return }
         tearDown()
@@ -985,7 +1005,13 @@ extension GlassifAIRealtimeSession: LKRTCPeerConnectionDelegate {
 }
 
 extension GlassifAIRealtimeSession: LKRTCDataChannelDelegate {
-  nonisolated func dataChannelDidChangeState(_ dataChannel: LKRTCDataChannel) {}
+  nonisolated func dataChannelDidChangeState(_ dataChannel: LKRTCDataChannel) {
+    guard dataChannel.readyState == .closed else { return }
+    Task { @MainActor in
+      guard self.dataChannel === dataChannel else { return }
+      endCameraUse()
+    }
+  }
   nonisolated func dataChannel(
     _ dataChannel: LKRTCDataChannel, didReceiveMessageWith buffer: LKRTCDataBuffer
   ) {
