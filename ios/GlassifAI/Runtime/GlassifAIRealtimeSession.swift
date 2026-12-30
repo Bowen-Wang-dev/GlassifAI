@@ -2,6 +2,7 @@ import AVFoundation
 import Combine
 import Foundation
 @preconcurrency import LiveKitWebRTC
+import UIKit
 
 @MainActor
 final class GlassifAIRealtimeSession: NSObject, ObservableObject {
@@ -49,6 +50,31 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
   private var visionTasks: [String: Task<Void, Never>] = [:]
   private var cameraCommandTasks: [String: Task<Void, Never>] = [:]
   private var sidebandEventTask: Task<Void, Never>?
+  #if DEBUG
+  struct VisionReplay {
+    let credentials: () -> (ChatGPTAuthTokens, [String])
+    let performRequest: (URLRequest) async throws -> (Data, URLResponse)
+    let completeDelegation: (String, String) -> Bool
+  }
+
+  private var visionReplay: VisionReplay?
+
+  func beginVisionReplay(_ replay: VisionReplay) {
+    precondition(state == .disconnected)
+    visionReplay = replay
+    state = .listening
+  }
+
+  func replayCallEvent(_ data: Data) {
+    handleDataChannelData(data)
+  }
+
+  func replaySidebandEvent(_ event: [String: Any], handoffID: String) async {
+    handleSidebandEvent(event)
+    await visionTasks[handoffID]?.value
+  }
+  #endif
+
   private var streamingCaptionRole = ""
   private var streamingCaptionMessageId = ""
   private var streamingCaptionText = ""
@@ -59,6 +85,13 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
     audioPolicy.phoneOutput = .speaker
     let id = UUID()
     sessionID = id
+    VisionDiagnostics.begin(id)
+    switch UIApplication.shared.applicationState {
+    case .active: recordVisionScene(.active)
+    case .inactive: recordVisionScene(.inactive)
+    case .background: recordVisionScene(.background)
+    @unknown default: break
+    }
     state = .connecting
     userTranscript = ""
     isMicrophoneMuted = false
@@ -100,6 +133,7 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
       guard self.peer === peer else { return }
       guard channel.readyState == .open else { throw RealtimeError.connectionTimedOut }
       state = .listening
+      VisionDiagnostics.record(.callConnected, in: .realtime, session: id)
       startSidebandEventLoop()
       #if DEBUG
       let connectedAt = ContinuousClock.now
@@ -231,14 +265,21 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
     state = .disconnected
   }
 
-  func submitVisionJPEG(_ jpeg: Data) {
-    visionCache.submit(jpeg)
+  func recordVisionScene(_ event: VisionDiagnostics.Event) {
+    VisionDiagnostics.record(event, in: .lifecycle, session: sessionID)
+  }
+
+  func submitVisionJPEG(_ jpeg: Data, diagnostics: UUID?) {
+    let cached = visionCache.submit(jpeg)
+    VisionDiagnostics.record(cached ? .cached : .jpegOversize, in: .cache, session: diagnostics)
   }
 
   func clearVision() {
     visionCache.clear()
+    VisionDiagnostics.record(.cacheInvalidated, in: .cache, session: sessionID)
     let requests = visionTasks
     visionTasks.removeAll()
+    VisionDiagnostics.record(.cancelled, in: .request, session: sessionID, count: requests.count)
     for (id, task) in requests {
       task.cancel()
       sendDelegationContext(
@@ -285,16 +326,26 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
   private func startSidebandEventLoop() {
     sidebandEventTask?.cancel()
     sidebandEventTask = Task { [weak self] in
+      guard let id = self?.sessionID else { return }
       var ticks = 0
+      var wasConnected = false
       while !Task.isCancelled {
         while let event = EmbeddedCodexBridge.nextSidebandEvent() {
           self?.handleSidebandEvent(event)
         }
         if ticks.isMultiple(of: 10) {
           let status = EmbeddedCodexBridge.sidebandStatus()
+          if !wasConnected, ["connected", "delegation received", "delegation sent"].contains(status) {
+            wasConnected = true
+            VisionDiagnostics.record(.sidebandReady, in: .realtime, session: id)
+          }
           if status.contains("failed") || status.hasPrefix("server error")
             || status == "server closed"
           {
+            let statusCode = status.range(of: #"\b[45][0-9]{2}(?=\s|$)"#, options: .regularExpression)
+              .flatMap { Int(status[$0]) }
+            VisionDiagnostics.record(.sidebandClosed, in: .realtime, session: id,
+              sample: .init(statusCode: statusCode))
             NSLog("[GlassifAI] Realtime client delegation channel closed")
             return
           }
@@ -309,6 +360,7 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
     if event["type"] as? String == "user_turn.completed",
       let transcript = event["transcript"] as? String
     {
+      VisionDiagnostics.record(.sidebandUserTurn, in: .realtime, session: sessionID)
       cameraVoiceAuthorization.recordUserTurn(transcript)
     } else {
       handleDelegation(event)
@@ -358,6 +410,7 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
     }
 
     let generation = visionCache.generation
+    VisionDiagnostics.record(.requested, in: .request, session: id)
     visionTasks[handoffId] = Task { [weak self] in
       guard let self, !Task.isCancelled, self.sessionID == id else { return }
       defer {
@@ -365,7 +418,8 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
       }
       let result: String
       do {
-        result = try await self.inspectCurrentView(question: question, generation: generation)
+        result = try await self.inspectCurrentView(
+          question: question, generation: generation, diagnostics: id)
       } catch {
         result = "I could not inspect the current view. Ask the user to try again."
       }
@@ -386,20 +440,42 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
   }
 
   private func sendDelegationContext(_ text: String, handoffId: String) {
-    if !EmbeddedCodexBridge.completeDelegation(handoffId: handoffId, text: text) {
+    #if DEBUG
+    if let visionReplay {
+      _ = visionReplay.completeDelegation(handoffId, text)
+      return
+    }
+    #endif
+    let queued = EmbeddedCodexBridge.completeDelegation(handoffId: handoffId, text: text)
+    VisionDiagnostics.record(queued ? .delegationReplyQueued : .delegationReplyFailed,
+      in: .realtime, session: sessionID)
+    if !queued {
       NSLog("[GlassifAI] Could not return client delegation")
     }
   }
 
-  private func inspectCurrentView(question: String, generation: UUID) async throws -> String {
+  private func inspectCurrentView(
+    question: String, generation: UUID, diagnostics: UUID
+  ) async throws -> String {
+    let startedAt = ContinuousClock.now
+    var outcome: VisionDiagnostics.Event = .noFreshFrame
+    defer {
+      if !Task.isCancelled {
+        VisionDiagnostics.record(
+          outcome, in: .request, session: diagnostics,
+          sample: .init(durationMilliseconds: VisionDiagnostics.milliseconds(startedAt.duration(to: .now))))
+      }
+    }
     guard visionCache.generation == generation, visionCache.freshJPEG() != nil else {
       return "No fresh camera frame is available. Ask the user to point the camera and try again."
     }
-    let tokens = try await ChatGPTAuthSession.shared.freshTokens()
-    let available = ChatGPTAuthSession.shared.availableModels
+    outcome = .authFailed
+    let (tokens, available) = try await visionCredentials()
+    outcome = .noModel
     guard let model = available.first(where: { $0 == "gpt-5.6-sol" }) ?? available.first else {
       throw RealtimeError.noModel
     }
+    outcome = .preparationFailed
     var components = URLComponents(
       url: ChatGPTAPI.codexBase.appending(path: "responses"),
       resolvingAgainstBaseURL: false)!
@@ -415,18 +491,40 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
     }
     try Task.checkCancellation()
     guard visionCache.generation == generation, let jpeg = visionCache.freshJPEG() else {
+      outcome = .frameInvalidated
       throw CancellationError()
     }
-    request.httpBody = try makeVisionBody(jpeg: jpeg, question: question, model: model)
-    let (data, response) = try await URLSession.shared.data(for: request)
-    guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-      let body = String(data: data, encoding: .utf8)
-    else {
-      throw RealtimeError.visionFailed
-    }
+    let requestBody = try makeVisionBody(jpeg: jpeg, question: question, model: model)
+    request.httpBody = requestBody
+    VisionDiagnostics.record(
+      .httpStarted, in: .request, session: diagnostics, sample: .init(bytes: requestBody.count))
+    outcome = .httpFailed
+    let (data, response) = try await performVisionRequest(request)
+    guard let http = response as? HTTPURLResponse else { throw RealtimeError.visionFailed }
+    VisionDiagnostics.record(.httpResponse, in: .request, session: diagnostics,
+      sample: .init(statusCode: http.statusCode))
+    guard (200..<300).contains(http.statusCode) else { throw RealtimeError.visionFailed }
+    outcome = .invalidResponse
+    guard let body = String(data: data, encoding: .utf8) else { throw RealtimeError.visionFailed }
     let text = Self.parseResponsesText(body).trimmingCharacters(in: .whitespacesAndNewlines)
     guard !text.isEmpty else { throw RealtimeError.visionFailed }
+    outcome = .completed
     return String(text.prefix(2_000))
+  }
+
+  private func visionCredentials() async throws -> (ChatGPTAuthTokens, [String]) {
+    #if DEBUG
+    if let visionReplay { return visionReplay.credentials() }
+    #endif
+    let tokens = try await ChatGPTAuthSession.shared.freshTokens()
+    return (tokens, ChatGPTAuthSession.shared.availableModels)
+  }
+
+  private func performVisionRequest(_ request: URLRequest) async throws -> (Data, URLResponse) {
+    #if DEBUG
+    if let visionReplay { return try await visionReplay.performRequest(request) }
+    #endif
+    return try await URLSession.shared.data(for: request)
   }
 
   private func makeVisionBody(jpeg: Data, question: String, model: String) throws -> Data {
@@ -459,6 +557,8 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
   }
 
   private func tearDown() {
+    VisionDiagnostics.record(.cancelled, in: .request, session: sessionID, count: visionTasks.count)
+    VisionDiagnostics.finish(sessionID)
     sessionID = UUID()
     for task in visionTasks.values { task.cancel() }
     visionTasks.removeAll()

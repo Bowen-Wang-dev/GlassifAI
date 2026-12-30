@@ -166,10 +166,12 @@ struct VisionFrameCache {
   private var jpeg: Data?
   private var receivedAt: Date?
 
-  mutating func submit(_ jpeg: Data, at date: Date = Date()) {
-    guard jpeg.count <= 1_500_000 else { return }
+  @discardableResult
+  mutating func submit(_ jpeg: Data, at date: Date = Date()) -> Bool {
+    guard jpeg.count <= 1_500_000 else { return false }
     self.jpeg = jpeg
     receivedAt = date
+    return true
   }
 
   mutating func clear() {

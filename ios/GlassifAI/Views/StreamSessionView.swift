@@ -52,7 +52,7 @@ struct StreamSessionView: View {
       }
     }
     .task {
-      bindCameraControls()
+      Self.bindCameraControls(cameraControls, camera: camera, viewModel: viewModel, voice: voice)
       cameraControls.setBackground(scenePhase == .background)
       cameraControls.select(captureSource)
       voice.selectAudioSource(captureSource)
@@ -86,6 +86,12 @@ struct StreamSessionView: View {
       }
     }
     .onChange(of: scenePhase) { _, phase in
+      switch phase {
+      case .active: voice.recordVisionScene(.active)
+      case .inactive: voice.recordVisionScene(.inactive)
+      case .background: voice.recordVisionScene(.background)
+      @unknown default: break
+      }
       cameraControls.setBackground(phase == .background)
       guard phase == .active else { return }
       if cameraControls.wantsCamera, captureSource == .iPhoneCamera,
@@ -140,8 +146,11 @@ struct StreamSessionView: View {
     }
   }
 
-  private func bindCameraControls() {
-    let controls = cameraControls
+  @MainActor
+  static func bindCameraControls(
+    _ controls: CameraControls, camera: GlassifAICamera,
+    viewModel: StreamSessionViewModel, voice: GlassifAIRealtimeSession
+  ) {
     controls.start = { [weak controls, weak camera, weak viewModel] source, id in
       guard let controls else { return "Camera controls are unavailable." }
       let isCurrent = { [weak controls] in controls?.allowsCapture(source, id: id) == true }
@@ -164,9 +173,12 @@ struct StreamSessionView: View {
       camera?.invalidateFrames()
       voice?.clearVision()
     }
-    let submitFrame: (Data, UUID) -> Void = { [weak controls, weak voice] jpeg, id in
-      guard controls?.acceptsFrame(id) == true else { return }
-      voice?.submitVisionJPEG(jpeg)
+    let submitFrame: (Data, UUID, UUID?) -> Void = { [weak controls, weak voice] jpeg, id, diagnostics in
+      guard controls?.acceptsFrame(id) == true else {
+        VisionDiagnostics.record(.frameInvalidated, in: .cache, session: diagnostics)
+        return
+      }
+      voice?.submitVisionJPEG(jpeg, diagnostics: diagnostics)
     }
     camera.onVisionJPEG = submitFrame
     viewModel.onVisionJPEG = submitFrame

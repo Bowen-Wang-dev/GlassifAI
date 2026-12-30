@@ -10,7 +10,7 @@ final class GlassifAICamera: NSObject, ObservableObject {
 
   let captureSession = AVCaptureSession()
   let expandedPreview = ExpandedCameraPreview.Feed()
-  var onVisionJPEG: ((Data, UUID) -> Void)?
+  var onVisionJPEG: ((Data, UUID, UUID?) -> Void)?
   private let frameID = OSAllocatedUnfairLock<UUID?>(initialState: nil)
   nonisolated var captureGeneration: UUID? { frameID.withLock { $0 } }
 
@@ -126,20 +126,40 @@ extension GlassifAICamera: AVCaptureVideoDataOutputSampleBufferDelegate {
     didOutput sampleBuffer: CMSampleBuffer,
     from connection: AVCaptureConnection
   ) {
-    guard let id = frameID.withLock({ $0 }),
-      let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer)
-    else { return }
+    guard let id = frameID.withLock({ $0 }) else { return }
+    let diagnostics = VisionDiagnostics.currentSession
+    VisionDiagnostics.record(
+      .received, in: .phone, session: diagnostics, sample: .init(buffer: sampleBuffer))
+    guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+      VisionDiagnostics.record(.missingBuffer, in: .phone, session: diagnostics)
+      return
+    }
     expandedPreview.enqueue(sampleBuffer)
     Task { @MainActor [weak self] in
-      guard let self, self.frameID.withLock({ $0 }) == id,
-        Date().timeIntervalSince(self.lastVisionFrame) >= 1
-      else { return }
+      guard let self, self.frameID.withLock({ $0 }) == id else {
+        VisionDiagnostics.record(.droppedBeforeProcessing, in: .phone, session: diagnostics)
+        return
+      }
+      guard Date().timeIntervalSince(self.lastVisionFrame) >= 1 else {
+        VisionDiagnostics.record(.jpegThrottled, in: .phone, session: diagnostics)
+        return
+      }
       self.lastVisionFrame = Date()
       let image = CIImage(cvPixelBuffer: pixelBuffer)
-      guard let cgImage = self.ciContext.createCGImage(image, from: image.extent),
-        let jpeg = UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.58)
-      else { return }
-      self.onVisionJPEG?(jpeg, id)
+      guard let cgImage = self.ciContext.createCGImage(image, from: image.extent) else {
+        VisionDiagnostics.record(.renderFailed, in: .phone, session: diagnostics)
+        return
+      }
+      VisionDiagnostics.record(
+        .rendered, in: .phone, session: diagnostics,
+        sample: .init(width: cgImage.width, height: cgImage.height))
+      guard let jpeg = UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.58) else {
+        VisionDiagnostics.record(.jpegFailed, in: .phone, session: diagnostics)
+        return
+      }
+      VisionDiagnostics.record(
+        .jpegEncoded, in: .phone, session: diagnostics, sample: .init(bytes: jpeg.count))
+      self.onVisionJPEG?(jpeg, id, diagnostics)
     }
   }
 }

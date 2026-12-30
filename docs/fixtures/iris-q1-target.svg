@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="279.4mm" height="215.9mm" viewBox="0 0 279.4 215.9">
+  <title>Iris Q1 camera calibration target</title>
+  <desc>Eight field markers, a center cross, a checkerboard, four bilingual reading lines and a 50 mm scale.</desc>
+  <defs>
+    <rect id="marker" x="-2.8" y="-2.8" width="5.6" height="5.6" fill="none" stroke="#000" stroke-width="0.6"/>
+    <pattern id="grid" x="159" y="69" width="16" height="16" patternUnits="userSpaceOnUse">
+      <path d="M0 0h8v8H0z M8 8h8v8H8z"/>
+    </pattern>
+  </defs>
+  <rect width="279.4" height="215.9" fill="#fff"/>
+  <rect x="12" y="12" width="255.4" height="191.9" fill="none" stroke="#000" stroke-width="0.35"/>
+  <g font-family="Arial, 'PingFang SC', 'Noto Sans CJK SC', sans-serif">
+    <g text-anchor="middle" font-size="4" font-weight="700">
+      <use href="#marker" x="19" y="19"/><text x="28" y="20.4">TL</text>
+      <use href="#marker" x="139.7" y="19"/><text x="139.7" y="28">T</text>
+      <use href="#marker" x="260.4" y="19"/><text x="251.4" y="20.4">TR</text>
+      <use href="#marker" x="19" y="107.95"/><text x="27" y="109.35">L</text>
+      <use href="#marker" x="260.4" y="107.95"/><text x="252.4" y="109.35">R</text>
+      <use href="#marker" x="19" y="196.9"/><text x="28" y="198.3">BL</text>
+      <use href="#marker" x="139.7" y="196.9"/><text x="139.7" y="189">B</text>
+      <use href="#marker" x="260.4" y="196.9"/><text x="251.4" y="198.3">BR</text>
+    </g>
+    <path d="M139.7 31v9m-2.5-6.5 2.5-2.5 2.5 2.5 M135.7 107.95h8m-4-4v8"
+          fill="none" stroke="#000" stroke-width="0.65"/>
+    <text x="139.7" y="49" text-anchor="middle" font-size="6" font-weight="700">IRIS Q1 · TARGET 01</text>
+    <g xml:lang="zh-Hans">
+      <text x="37" y="79" font-size="7">Gate R7 北门十七</text>
+      <text x="37" y="99" font-size="5">Room B4 蓝色路线</text>
+      <text x="37" y="119" font-size="3.5">Desk K2 三号窗口</text>
+      <text x="37" y="139" font-size="2.5">Exit M9 请向左走</text>
+    </g>
+    <rect x="159" y="69" width="64" height="64" fill="url(#grid)" stroke="#000" stroke-width="0.35"/>
+    <text x="191" y="149" text-anchor="middle" font-size="3.25">8 × 8 squares · 8 mm per square</text>
+    <path d="M114.7 173h50 M114.7 171v4 M124.7 172v2 M134.7 172v2 M144.7 172v2 M154.7 172v2 M164.7 171v4"
+          fill="none" stroke="#000" stroke-width="0.5"/>
+    <text x="139.7" y="181" text-anchor="middle" font-size="3.25">50 mm at actual size</text>
+  </g>
+</svg>

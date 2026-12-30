@@ -83,8 +83,6 @@ class StreamSessionViewModel: ObservableObject {
   private var stoppingCamera: MWDATCamera.Camera?
   var onCaptureFailure: ((UUID, String) -> Void)?
   var onStreamPaused: ((Bool, UUID) -> Void)?
-  private var backgroundFrameCount = 0
-  private var bgDiagLogged = false
 
   init(wearables: WearablesInterface?) {
     self.wearables = wearables
@@ -119,42 +117,61 @@ class StreamSessionViewModel: ObservableObject {
 
   /// Latest glasses view, compressed at most once per second for the
   /// memory-only GlassifAI vision bridge.
-  var onVisionJPEG: ((Data, UUID) -> Void)?
+  var onVisionJPEG: ((Data, UUID, UUID?) -> Void)?
   private var lastVisionFrameAt = Date.distantPast
 
   private func setupVideoDecoder(id: UUID) {
     let decoder = videoDecoder
     decoder.setFrameCallback { [weak self, weak decoder] decodedFrame in
+      let diagnostics = VisionDiagnostics.currentSession
+      VisionDiagnostics.record(.decoded, in: .glassesBackground, session: diagnostics)
       Task { @MainActor [weak self, weak decoder] in
         guard let self, let decoder, self.videoDecoder === decoder,
           self.captureID == id, self.isCaptureCurrent?() == true,
           self.camera?.stream.state == .streaming
-        else { return }
-        let pixelBuffer = decodedFrame.pixelBuffer
-        let width = CVPixelBufferGetWidth(pixelBuffer)
-        let height = CVPixelBufferGetHeight(pixelBuffer)
-        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-        let rect = CGRect(x: 0, y: 0, width: width, height: height)
-        if let cgImage = self.cpuCIContext.createCGImage(ciImage, from: rect) {
-          let image = UIImage(cgImage: cgImage)
-          self.emitVisionJPEG(image)
-          if self.backgroundFrameCount <= 5 || self.backgroundFrameCount % 120 == 0 {
-            NSLog(
-              "[Stream] Background frame #%d decoded and forwarded (%dx%d)",
-              self.backgroundFrameCount, width, height)
-          }
+        else {
+          VisionDiagnostics.record(.droppedBeforeProcessing, in: .glassesBackground, session: diagnostics)
+          return
         }
+        self.renderBackgroundFrame(decodedFrame.pixelBuffer, diagnostics: diagnostics)
       }
     }
   }
 
-  private func emitVisionJPEG(_ image: UIImage) {
-    guard let id = captureID, Date().timeIntervalSince(lastVisionFrameAt) >= 1,
-      let jpeg = image.jpegData(compressionQuality: 0.58),
-      jpeg.count <= 1_500_000
-    else { return }
+  private func renderBackgroundFrame(_ pixelBuffer: CVPixelBuffer, diagnostics: UUID?) {
+    let width = CVPixelBufferGetWidth(pixelBuffer)
+    let height = CVPixelBufferGetHeight(pixelBuffer)
+    let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+    let rect = CGRect(x: 0, y: 0, width: width, height: height)
+    guard let cgImage = cpuCIContext.createCGImage(ciImage, from: rect) else {
+      VisionDiagnostics.record(.renderFailed, in: .glassesBackground, session: diagnostics)
+      return
+    }
+    VisionDiagnostics.record(
+      .rendered, in: .glassesBackground, session: diagnostics,
+      sample: .init(width: cgImage.width, height: cgImage.height))
+    emitVisionJPEG(UIImage(cgImage: cgImage), source: .glassesBackground, diagnostics: diagnostics)
+  }
+
+  private func emitVisionJPEG(
+    _ image: UIImage, source: VisionDiagnostics.Source, diagnostics: UUID?
+  ) {
+    guard let id = captureID else { return }
+    guard Date().timeIntervalSince(lastVisionFrameAt) >= 1 else {
+      VisionDiagnostics.record(.jpegThrottled, in: source, session: diagnostics)
+      return
+    }
+    guard let jpeg = image.jpegData(compressionQuality: 0.58) else {
+      VisionDiagnostics.record(.jpegFailed, in: source, session: diagnostics)
+      return
+    }
+    guard jpeg.count <= 1_500_000 else {
+      VisionDiagnostics.record(.jpegOversize, in: source, session: diagnostics)
+      return
+    }
     lastVisionFrameAt = Date()
-    onVisionJPEG?(jpeg, id)
+    VisionDiagnostics.record(.jpegEncoded, in: source, session: diagnostics, sample: .init(bytes: jpeg.count))
+    onVisionJPEG?(jpeg, id, diagnostics)
   }
 
   /// Use the selected resolution the next time the camera starts.
@@ -191,55 +208,53 @@ class StreamSessionViewModel: ObservableObject {
     // enabling continuous streaming even when the screen is locked.
     videoFrameListenerToken = stream.videoFramePublisher.listen {
       [weak self, weak stream] videoFrame in
+      let diagnostics = VisionDiagnostics.currentSession
+      VisionDiagnostics.record(
+        .received, in: .glasses, session: diagnostics, sample: .init(buffer: videoFrame.sampleBuffer))
       Task { @MainActor [weak self, weak stream] in
         guard let self, let stream, self.camera?.stream === stream,
-          self.captureID == id, self.isCaptureCurrent?() == true
-        else { return }
-
-        guard stream.state == .streaming else { return }
+          self.captureID == id, self.isCaptureCurrent?() == true, stream.state == .streaming
+        else {
+          VisionDiagnostics.record(.droppedBeforeProcessing, in: .glasses, session: diagnostics)
+          return
+        }
         let isInBackground = UIApplication.shared.applicationState == .background
+        let source: VisionDiagnostics.Source = isInBackground ? .glassesBackground : .glassesForeground
+        VisionDiagnostics.record(.received, in: source, session: diagnostics)
 
         if !isInBackground {
-          self.backgroundFrameCount = 0
-          self.bgDiagLogged = false
           if let image = videoFrame.makeUIImage() {
+            VisionDiagnostics.record(
+              .rendered, in: source, session: diagnostics,
+              sample: .init(width: image.cgImage?.width, height: image.cgImage?.height))
             self.currentVideoFrame = image
-            self.emitVisionJPEG(image)
+            self.emitVisionJPEG(image, source: source, diagnostics: diagnostics)
             if !self.hasReceivedFirstFrame {
               self.hasReceivedFirstFrame = true
             }
+          } else {
+            VisionDiagnostics.record(.renderFailed, in: source, session: diagnostics)
           }
         } else {
           // In background: makeUIImage() uses VideoToolbox GPU rendering which iOS suspends.
           // Instead, use our VideoDecoder (VTDecompressionSession) to decode compressed
           // frames into pixel buffers, then convert via CPU CIContext.
-          self.backgroundFrameCount += 1
-
           let sampleBuffer = videoFrame.sampleBuffer
           let hasCompressedData = CMSampleBufferGetDataBuffer(sampleBuffer) != nil
 
           if hasCompressedData {
             // Compressed frame (HEVC/H.264) - decode via VTDecompressionSession
+            VisionDiagnostics.record(.decodeSubmitted, in: source, session: diagnostics)
             do {
               try self.videoDecoder.decode(sampleBuffer)
             } catch {
-              if self.backgroundFrameCount <= 5 || self.backgroundFrameCount % 120 == 0 {
-                NSLog(
-                  "[Stream] Background frame #%d decode error: %@",
-                  self.backgroundFrameCount, String(describing: error))
-              }
+              VisionDiagnostics.record(.decodeFailed, in: source, session: diagnostics)
             }
           } else if let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
-            // Raw pixel buffer - convert directly via CPU CIContext
-            let width = CVPixelBufferGetWidth(pixelBuffer)
-            let height = CVPixelBufferGetHeight(pixelBuffer)
-            let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-            let rect = CGRect(x: 0, y: 0, width: width, height: height)
-            if let cgImage = self.cpuCIContext.createCGImage(ciImage, from: rect) {
-              let image = UIImage(cgImage: cgImage)
-              self.emitVisionJPEG(image)
-            }
+            self.renderBackgroundFrame(pixelBuffer, diagnostics: diagnostics)
             self.videoDecoder.invalidateSession()
+          } else {
+            VisionDiagnostics.record(.missingBuffer, in: source, session: diagnostics)
           }
         }
       }
@@ -431,8 +446,6 @@ class StreamSessionViewModel: ObservableObject {
     showPhotoPreview = false
     hasReceivedFirstFrame = false
     lastVisionFrameAt = .distantPast
-    backgroundFrameCount = 0
-    bgDiagLogged = false
   }
 
   private func detachCamera() {
