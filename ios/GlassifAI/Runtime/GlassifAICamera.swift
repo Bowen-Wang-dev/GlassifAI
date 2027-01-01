@@ -10,7 +10,7 @@ final class GlassifAICamera: NSObject, ObservableObject {
 
   let captureSession = AVCaptureSession()
   let expandedPreview = ExpandedCameraPreview.Feed()
-  var onVisionJPEG: ((Data, UUID, UUID?) -> Void)?
+  var onVisionJPEG: ((Data, UUID, UUID?, Date) -> Void)?
   private let frameID = OSAllocatedUnfairLock<UUID?>(initialState: nil)
   nonisolated var captureGeneration: UUID? { frameID.withLock { $0 } }
 
@@ -127,6 +127,7 @@ extension GlassifAICamera: AVCaptureVideoDataOutputSampleBufferDelegate {
     from connection: AVCaptureConnection
   ) {
     guard let id = frameID.withLock({ $0 }) else { return }
+    let receivedAt = Date()
     let diagnostics = VisionDiagnostics.currentSession
     VisionDiagnostics.record(
       .received, in: .phone, session: diagnostics, sample: .init(buffer: sampleBuffer))
@@ -134,32 +135,28 @@ extension GlassifAICamera: AVCaptureVideoDataOutputSampleBufferDelegate {
       VisionDiagnostics.record(.missingBuffer, in: .phone, session: diagnostics)
       return
     }
+    let format = CMSampleBufferGetFormatDescription(sampleBuffer)
     expandedPreview.enqueue(sampleBuffer)
     Task { @MainActor [weak self] in
       guard let self, self.frameID.withLock({ $0 }) == id else {
         VisionDiagnostics.record(.droppedBeforeProcessing, in: .phone, session: diagnostics)
         return
       }
-      guard Date().timeIntervalSince(self.lastVisionFrame) >= 1 else {
+      guard receivedAt.timeIntervalSince(self.lastVisionFrame) >= 1 else {
         VisionDiagnostics.record(.jpegThrottled, in: .phone, session: diagnostics)
         return
       }
-      self.lastVisionFrame = Date()
-      let image = CIImage(cvPixelBuffer: pixelBuffer)
-      guard let cgImage = self.ciContext.createCGImage(image, from: image.extent) else {
+      self.lastVisionFrame = receivedAt
+      guard let cgImage = VisionFrameImage.renderPhone(pixelBuffer, format: format, in: self.ciContext) else {
         VisionDiagnostics.record(.renderFailed, in: .phone, session: diagnostics)
         return
       }
       VisionDiagnostics.record(
         .rendered, in: .phone, session: diagnostics,
         sample: .init(width: cgImage.width, height: cgImage.height))
-      guard let jpeg = UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.58) else {
-        VisionDiagnostics.record(.jpegFailed, in: .phone, session: diagnostics)
-        return
+      if let jpeg = VisionJPEG.encode(UIImage(cgImage: cgImage), source: .phone, session: diagnostics) {
+        self.onVisionJPEG?(jpeg, id, diagnostics, receivedAt)
       }
-      VisionDiagnostics.record(
-        .jpegEncoded, in: .phone, session: diagnostics, sample: .init(bytes: jpeg.count))
-      self.onVisionJPEG?(jpeg, id, diagnostics)
     }
   }
 }
@@ -169,7 +166,7 @@ struct GlassifAICameraPreview: UIViewRepresentable {
 
   func makeUIView(context: Context) -> PreviewView {
     let view = PreviewView()
-    view.previewLayer.videoGravity = .resizeAspectFill
+    view.previewLayer.videoGravity = .resizeAspect
     return view
   }
 
@@ -192,7 +189,7 @@ struct ExpandedCameraPreview: UIViewRepresentable {
 
   func makeUIView(context: Context) -> PreviewView {
     let view = PreviewView()
-    view.displayLayer.videoGravity = .resizeAspectFill
+    view.displayLayer.videoGravity = .resizeAspect
     return view
   }
 

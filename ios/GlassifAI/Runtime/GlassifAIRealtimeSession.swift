@@ -508,7 +508,8 @@ final class GlassifAIRealtimeSession: NSObject, ObservableObject {
     VisionDiagnostics.record(
       .httpStarted, in: .request, session: diagnostics, sample: .init(
         bytes: requestBody.count,
-        durationMilliseconds: visionCache.receivedAt.map { Int(Date().timeIntervalSince($0) * 1_000) }))
+        durationMilliseconds: visionCache.receivedAt.map { Int(Date().timeIntervalSince($0) * 1_000) },
+        jpegBytes: jpeg.count))
     outcome = .httpFailed
     let (data, response) = try await performVisionRequest(request)
     guard let http = response as? HTTPURLResponse else { throw RealtimeError.visionFailed }

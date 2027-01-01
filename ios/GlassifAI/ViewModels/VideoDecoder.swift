@@ -22,11 +22,13 @@ final class GlassesFramePipeline: @unchecked Sendable {
   private let window = OSAllocatedUnfairLock(initialState: Window(background: false))
   private let queue = DispatchQueue(label: "ai.glassifai.glasses.frames", qos: .userInitiated)
   private let slots = DispatchSemaphore(value: 3)
+  private let discontinuity = OSAllocatedUnfairLock(initialState: 0)
   // Confined to queue, including reset and destruction of active decoder sessions.
   private var decoder = VideoDecoder()
   private let context = CIContext(options: [.useSoftwareRenderer: true])
   private var lastJPEG: (window: UUID, time: ContinuousClock.Instant)?
   private var lastPTS: CMTime?
+  private var decodedDiscontinuity = 0
 
   func invalidate(background: Bool, resetStream: Bool = false) {
     window.withLock { $0 = Window(background: background) }
@@ -49,7 +51,13 @@ final class GlassesFramePipeline: @unchecked Sendable {
     let source: VisionDiagnostics.Source = snapshot.background ? .glassesBackground : .glassesForeground
     VisionDiagnostics.record(.received, in: .glasses, session: diagnostics, sample: .init(buffer: buffer))
     VisionDiagnostics.record(.received, in: source, session: diagnostics, sample: .init(buffer: buffer))
-    guard slots.wait(timeout: .now()) == .success else {
+    let compressed = CMSampleBufferGetDataBuffer(buffer) != nil
+    let sequence = discontinuity.withLock { gap -> Int? in
+      if slots.wait(timeout: .now()) == .success { return gap }
+      if compressed { gap += 1 }
+      return nil
+    }
+    guard let sequence else {
       VisionDiagnostics.record(.droppedBeforeProcessing, in: source, session: diagnostics)
       return
     }
@@ -74,7 +82,12 @@ final class GlassesFramePipeline: @unchecked Sendable {
       let pixel: CVPixelBuffer
       if let raw = CMSampleBufferGetImageBuffer(buffer) {
         pixel = raw
-      } else if CMSampleBufferGetDataBuffer(buffer) != nil {
+      } else if compressed {
+        // A saturated queue may have dropped a reference. Restart at the next sync sample.
+        if decodedDiscontinuity != sequence {
+          decoder = VideoDecoder()
+          decodedDiscontinuity = sequence
+        }
         VisionDiagnostics.record(.decodeSubmitted, in: source, session: diagnostics)
         do {
           guard let decoded = try decoder.decode(buffer) else {
@@ -99,29 +112,15 @@ final class GlassesFramePipeline: @unchecked Sendable {
         VisionDiagnostics.record(.jpegThrottled, in: source, session: diagnostics)
         if snapshot.background { return }
       }
-      let frame = CIImage(cvPixelBuffer: pixel)
-      guard let cg = context.createCGImage(frame, from: frame.extent) else {
+      guard let cg = VisionFrameImage.renderGlasses(pixel, in: context) else {
         VisionDiagnostics.record(.renderFailed, in: source, session: diagnostics)
         return
       }
       let image = UIImage(cgImage: cg)
       VisionDiagnostics.record(.rendered, in: source, session: diagnostics,
         sample: .init(width: cg.width, height: cg.height))
-      var jpeg: Data?
-      if due {
-        if let data = image.jpegData(compressionQuality: 0.58) {
-          if data.count <= 1_500_000 {
-            jpeg = data
-            lastJPEG = (snapshot.id, now)
-            VisionDiagnostics.record(.jpegEncoded, in: source, session: diagnostics,
-              sample: .init(bytes: data.count))
-          } else {
-            VisionDiagnostics.record(.jpegOversize, in: source, session: diagnostics)
-          }
-        } else {
-          VisionDiagnostics.record(.jpegFailed, in: source, session: diagnostics)
-        }
-      }
+      let jpeg = due ? VisionJPEG.encode(image, source: source, session: diagnostics) : nil
+      if jpeg != nil { lastJPEG = (snapshot.id, now) }
       pendingDelivery = true
       DispatchQueue.main.async { [self, jpeg] in
         defer { slots.signal() }

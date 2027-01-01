@@ -6,6 +6,9 @@ struct SettingsView: View {
   @AppStorage(CaptureSource.defaultsKey) private var captureSourceRaw = CaptureSource.iPhoneCamera
     .rawValue
 
+  @AppStorage(VisionPreferences.rateKey) private var glassesRate = VisionPreferences.defaultRate
+  @AppStorage(VisionPreferences.qualityKey) private var qualityPercent = VisionPreferences.defaultQuality
+
   var body: some View {
     NavigationStack {
       Form {
@@ -29,6 +32,30 @@ struct SettingsView: View {
               ? "Uses the camera in your Meta glasses. If registration is needed, setup opens when you return. Changing source turns off the current camera."
               : "Uses this iPhone’s back camera. Changing source turns off the current camera."
           )
+        }
+
+        Section {
+          Picker("Glasses frame rate", selection: $glassesRate) {
+            ForEach(VisionPreferences.rates, id: \.self) { rate in
+              Text("\(rate) FPS").tag(rate)
+            }
+          }
+          VStack(alignment: .leading) {
+            LabeledContent("Image quality") {
+              Text("\(qualityPercent)%").monospacedDigit()
+            }
+            Slider(value: Binding(
+              get: { Double(qualityPercent) },
+              set: { qualityPercent = Int($0.rounded()) }
+            ), in: 1...100, step: 1) {
+              Text("Image quality")
+            }
+            .accessibilityValue("\(qualityPercent)%")
+          }
+        } header: {
+          Text("Video")
+        } footer: {
+          Text("Frame rate applies the next time you turn on the glasses camera. Image quality applies to the next image from either camera. 100% uses maximum JPEG quality. Large images may use a lower quality to fit.")
         }
 
         Section {

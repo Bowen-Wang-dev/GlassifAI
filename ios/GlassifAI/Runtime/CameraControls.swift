@@ -176,7 +176,7 @@ struct VisionFrameCache {
 
   @discardableResult
   mutating func submit(_ jpeg: Data, at date: Date = Date()) -> Bool {
-    guard jpeg.count <= 1_500_000 else { return false }
+    guard jpeg.count <= VisionJPEG.byteBudget else { return false }
     self.jpeg = jpeg
     receivedAt = date
     return true

@@ -189,7 +189,7 @@ struct StreamSessionView: View {
       }
       voice?.submitVisionJPEG(jpeg, diagnostics: diagnostics, at: receivedAt)
     }
-    camera.onVisionJPEG = { submitFrame($0, $1, $2, Date()) }
+    camera.onVisionJPEG = submitFrame
     viewModel.onVisionJPEG = submitFrame
     viewModel.onCaptureFailure = { [weak controls] id, message in
       controls?.captureFailed(.glasses, id: id, message: message)

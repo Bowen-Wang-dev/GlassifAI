@@ -30,6 +30,12 @@ final class ForegroundVisionTests: XCTestCase {
     let controls = CameraControls()
     StreamSessionView.bindCameraControls(controls, camera: phoneCamera, viewModel: stream, voice: voice)
     defer { stream.stopSession() }
+    let submitJPEG = try XCTUnwrap(stream.onVisionJPEG)
+    var submittedFrame: (Data, UUID, UUID?, Date)?
+    stream.onVisionJPEG = { jpeg, id, diagnostics, date in
+      submittedFrame = (jpeg, id, diagnostics, date)
+      submitJPEG(jpeg, id, diagnostics, date)
+    }
 
     let question = "我手里拿的是什么？"
     let answer = "你手里拿着一株植物。"
@@ -86,6 +92,8 @@ final class ForegroundVisionTests: XCTestCase {
     let jpegPrefix = "data:image/jpeg;base64,"
     XCTAssertTrue(imageURL.hasPrefix(jpegPrefix))
     let jpeg = try XCTUnwrap(Data(base64Encoded: String(imageURL.dropFirst(jpegPrefix.count))))
+    let submitted = try XCTUnwrap(submittedFrame)
+    XCTAssertEqual(jpeg, submitted.0)
     XCTAssertEqual(Array(jpeg.prefix(2)), [0xFF, 0xD8])
     let image = try XCTUnwrap(UIImage(data: jpeg))
     XCTAssertEqual(image.size, try XCTUnwrap(stream.currentVideoFrame).size)
@@ -95,6 +103,7 @@ final class ForegroundVisionTests: XCTestCase {
 
     let cameraStopped = await controls.setEnabled(false)
     XCTAssertEqual(try cameraStopped.get(), false)
+    submitJPEG(submitted.0, submitted.1, submitted.2, submitted.3)
     await voice.replaySidebandEvent(delegation(id: "vision-2", question: question), handoffID: "vision-2")
     XCTAssertEqual(requests.count, 1)
     XCTAssertEqual(replies.count, 2)
@@ -193,8 +202,11 @@ final class ForegroundVisionTests: XCTestCase {
     await ask("unlocked")
     XCTAssertEqual(images, [b, c])
     controls.setBackground(true, callConnected: voice.callConnected)
-    _ = try await feed(background: true)
+    let lastBackgroundJPEG = try await feed(background: true)
     await voice.stop()
+    stream.onVisionJPEG?(lastBackgroundJPEG, id, nil, Date())
+    await ask("after-call-ended")
+    XCTAssertEqual(images, [b, c])
     XCTAssertFalse(controls.acceptsFrame(id))
     XCTAssertFalse(controls.wantsCamera)
     _ = await controls.setEnabled(false)

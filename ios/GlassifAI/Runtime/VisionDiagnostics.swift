@@ -31,10 +31,14 @@ enum VisionDiagnostics {
     var bytes: Int? = nil
     var durationMilliseconds: Int? = nil
     var statusCode: Int? = nil
+    var requestedFPS: Int? = nil
+    var jpegQuality: Double? = nil
+    var jpegBytes: Int? = nil
 
     init(
       width: Int? = nil, height: Int? = nil, ptsSeconds: Double? = nil,
-      bytes: Int? = nil, durationMilliseconds: Int? = nil, statusCode: Int? = nil
+      bytes: Int? = nil, durationMilliseconds: Int? = nil, statusCode: Int? = nil,
+      requestedFPS: Int? = nil, jpegQuality: Double? = nil, jpegBytes: Int? = nil
     ) {
       self.width = width
       self.height = height
@@ -42,6 +46,9 @@ enum VisionDiagnostics {
       self.bytes = bytes
       self.durationMilliseconds = durationMilliseconds
       self.statusCode = statusCode
+      self.requestedFPS = requestedFPS
+      self.jpegQuality = jpegQuality
+      self.jpegBytes = jpegBytes
     }
 
     init(buffer: CMSampleBuffer) {
@@ -52,6 +59,7 @@ enum VisionDiagnostics {
         let dimensions = CMVideoFormatDescriptionGetDimensions(format)
         width = Int(dimensions.width)
         height = Int(dimensions.height)
+        bytes = CMSampleBufferGetTotalSampleSize(buffer)
       }
       let seconds = CMSampleBufferGetPresentationTimeStamp(buffer).seconds
       if seconds.isFinite { ptsSeconds = seconds }
@@ -99,7 +107,8 @@ enum VisionDiagnostics {
             report?.sceneTransitions[index].requests.append(
               RequestEvent(milliseconds: elapsed, event: key, statusCode: value.statusCode,
                 cachedAtMilliseconds: event == .httpStarted ? cachedAt : nil,
-                frameAgeMilliseconds: event == .httpStarted ? value.durationMilliseconds : nil))
+                frameAgeMilliseconds: event == .httpStarted ? value.durationMilliseconds : nil,
+                jpegBytes: value.jpegBytes))
           }
         }
       }
@@ -169,6 +178,7 @@ enum VisionDiagnostics {
     let statusCode: Int?
     let cachedAtMilliseconds: Int?
     let frameAgeMilliseconds: Int?
+    let jpegBytes: Int?
   }
 
   private struct SceneTransition: Encodable, Sendable {
@@ -195,19 +205,33 @@ enum VisionDiagnostics {
     var lastHeight: Int?
     var lastStatusCode: Int?
     var totalBytes: Int?
+    var lastBytes: Int?
+    var maxBytes: Int?
+    var lastRequestedFPS: Int?
+    var lastJPEGQuality: Double?
+    var resolutionCounts: [String: Int]?
+    var jpegQualityCounts: [String: Int]?
+    var observedFPS: Double?
+    var meanBytesPerSecond: Double?
     var maxDurationMilliseconds: Int?
     var lastPTSOffsetMilliseconds: Double?
     private var firstPTSSeconds: Double?
+    private var firstBytes: Int?
 
     enum CodingKeys: String, CodingKey {
       case lastStatusCode
       case count, firstMilliseconds, lastMilliseconds, longestGapMilliseconds
       case lastWidth, lastHeight, totalBytes, maxDurationMilliseconds, lastPTSOffsetMilliseconds
+      case lastBytes, maxBytes, lastRequestedFPS, lastJPEGQuality, jpegQualityCounts
+      case observedFPS, meanBytesPerSecond, resolutionCounts
     }
 
     mutating func record(_ count: Int, at milliseconds: Int, sample: Sample) {
       self.count += count
-      if firstMilliseconds == nil { firstMilliseconds = milliseconds }
+      if firstMilliseconds == nil {
+        firstMilliseconds = milliseconds
+        firstBytes = sample.bytes
+      }
       if let lastMilliseconds {
         longestGapMilliseconds = max(longestGapMilliseconds ?? 0, milliseconds - lastMilliseconds)
       }
@@ -215,9 +239,21 @@ enum VisionDiagnostics {
       if let width = sample.width, let height = sample.height {
         lastWidth = width
         lastHeight = height
+        if resolutionCounts == nil { resolutionCounts = [:] }
+        resolutionCounts?["\(width)x\(height)", default: 0] += count
       }
       if let statusCode = sample.statusCode { lastStatusCode = statusCode }
-      if let bytes = sample.bytes { totalBytes = (totalBytes ?? 0) + bytes }
+      if let requestedFPS = sample.requestedFPS { lastRequestedFPS = requestedFPS }
+      if let quality = sample.jpegQuality {
+        lastJPEGQuality = quality
+        jpegQualityCounts = jpegQualityCounts ?? [:]
+        jpegQualityCounts?[String(quality), default: 0] += count
+      }
+      if let bytes = sample.bytes {
+        lastBytes = bytes
+        maxBytes = max(maxBytes ?? 0, bytes)
+        totalBytes = (totalBytes ?? 0) + bytes
+      }
       if let duration = sample.durationMilliseconds {
         maxDurationMilliseconds = max(maxDurationMilliseconds ?? 0, duration)
       }
@@ -225,6 +261,13 @@ enum VisionDiagnostics {
         let first = firstPTSSeconds ?? pts
         firstPTSSeconds = first
         lastPTSOffsetMilliseconds = (pts - first) * 1_000
+        if let firstMilliseconds, milliseconds > firstMilliseconds {
+          let seconds = Double(milliseconds - firstMilliseconds) / 1_000
+          observedFPS = Double(self.count - 1) / seconds
+          if let totalBytes, let firstBytes {
+            meanBytesPerSecond = Double(totalBytes - firstBytes) / seconds
+          }
+        }
       }
     }
   }

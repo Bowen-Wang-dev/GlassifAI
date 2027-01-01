@@ -129,3 +129,17 @@ P0 和 P1 核心真机验收已完成。Build 9 双向语音正常，手动开�
 下一轮先补两项本轮未单独测试的真机回归：解锁后换物验证预览和识别恢复，手动关镜后换物验证旧缓存失效及普通语音继续。
 
 Build 8 本地稳定基线为 8f5972c，32 项模拟器测试通过，恢复备份位于本地 Build8Archive。Build 9 的 35 项模拟器测试通过，签名安装后读回 1.0（9）。验收源码与已测试的源码差异一致。两处 AGENTS.md 的效率规范一致。历史实验见开发路线图与进度记录。
+
+## Build 11 · 视场、JPEG 与低帧率验收
+
+打开 Iris 的 Settings → Video，先用默认的 2 FPS 和 100% 画质。每档单独通话，导出报告后改为 7 FPS，保持 100% 画质对照。帧率在下次开镜时生效，画质在下一张 JPEG 编码时生效。两项设置保存在手机上。每次开镜请求 high，固定机位、距离、照明和 [Q1 标靶](fixtures/IRIS_Q1_CAPTURE.md)，每档对照至少三轮。
+
+1. 亮屏通话，开眼镜相机。确认双向语音、小窗和展开预览中的八个边缘标记和正确方向。用同机位眼镜原生录像做边界对照。问 GPT 菜单、小字、商品标签及左、右边缘物体，记录转写原文和错误字符。
+2. 连续换物，逐次提问，核对首轮和后续识别延迟。重复锁屏约 10 秒、60 秒、数分钟后的换物识别。解锁后立刻换新物体，确认预览和识别恢复。
+3. 手动关闭相机，换一个此前未入镜的物体并提问，确认没有请求旧画面且双向语音继续。重新开镜后挂断，确认眼镜采集停止、指示灯熄灭。
+4. 每档挂断后从应用容器取 `Library/Caches/iris-vision-diagnostics.json`，按档分别保留。下一通挂断会覆盖上一份。
+
+- `glasses.requestedHEVC.lastRequestedFPS` 是请求档位。`glasses.received` 的 `lastWidth` / `lastHeight`、`observedFPS`、`lastBytes`、`maxBytes`、`totalBytes` 和 `meanBytesPerSecond` 来自交付样本。首帧等待取 `received.firstMilliseconds` 减 `requestedHEVC.firstMilliseconds`。单次开镜的通话便于按档比较。
+- `glassesForeground` / `glassesBackground` 的 `rendered` 记录有效分辨率，`jpegEncoded` 记录档位分布、字节数和最大编码耗时。按场景读取 `requests` 中的 `jpegBytes`、`frameAgeMilliseconds`、HTTP 状态和完成事件。
+- 查看 `glasses.received.resolutionCounts` 以及各场景 `received` 和 `rendered` 的同名统计，比较 720×1280 与 504×896 的实际帧数和比例。分辨率变化与边界缺失要分别用尺寸统计和标靶核实。关镜后重开的通话用来验证生命周期，首帧和帧率对照使用只开一次相机的通话。
+- 若 2 FPS 出现锁屏停流、过期、延迟明显增加或同场文字可读性无改善，在 Settings → Video 选 7 FPS 后重新开镜。单独调整画质到 92% 验证持久化和报告中的质量分布，结束后恢复目标值。

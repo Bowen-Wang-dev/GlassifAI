@@ -20,9 +20,10 @@ struct VideoFrameView: View {
             GlassifAICameraPreview(session: camera.captureSession)
           }
         } else if isLive, let glassesImage {
-          Image(uiImage: glassesImage).resizable().scaledToFill()
+          Image(uiImage: glassesImage).resizable()
+            .scaledToFit()
         } else {
-          Color(uiColor: .secondarySystemBackground)
+          Color.clear
             .overlay {
               Image(systemName: "video.slash")
                 .font(.largeTitle)
@@ -31,7 +32,8 @@ struct VideoFrameView: View {
         }
       }
       .frame(width: geometry.size.width, height: geometry.size.height)
-      .clipped()
+      .background(Color(uiColor: .secondarySystemBackground),
+        in: RoundedRectangle(cornerRadius: isExpanded ? 16 : 10))
     }
   }
 }
@@ -55,7 +57,6 @@ struct VideoPreviewView: View {
             isLive: isLive, isExpanded: true
           )
           .aspectRatio(0.75, contentMode: .fit)
-          .clipShape(RoundedRectangle(cornerRadius: 16))
           .accessibilityElement(children: .ignore)
           .accessibilityLabel("\(source.label) camera preview. \(status)")
           .accessibilityAddTraits(.isImage)

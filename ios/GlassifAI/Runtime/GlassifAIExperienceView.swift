@@ -207,7 +207,6 @@ struct GlassifAIExperienceView: View {
           glassesImage: glassesImage, isLive: videoIsLive
         )
         .frame(width: 88, height: 66)
-        .clipShape(RoundedRectangle(cornerRadius: 10))
         VStack(alignment: .leading, spacing: 4) {
           Text("Video preview").font(.headline)
           Text(captureSource.label).font(.subheadline).foregroundStyle(.secondary)

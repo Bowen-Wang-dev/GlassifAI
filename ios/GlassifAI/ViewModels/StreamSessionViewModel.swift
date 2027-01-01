@@ -321,9 +321,11 @@ class StreamSessionViewModel: ObservableObject {
     let configuration = StreamConfiguration(
       videoCodec: .raw, resolution: selectedResolution, frameRate: 24)
     #else
+    let frameRate = UInt(VisionPreferences.glassesFrameRate())
     let configuration = StreamConfiguration(
-      videoCodec: .hvc1, resolution: selectedResolution, frameRate: 7)
-    VisionDiagnostics.record(.requestedHEVC, in: .glasses, session: VisionDiagnostics.currentSession)
+      videoCodec: .hvc1, resolution: selectedResolution, frameRate: frameRate)
+    VisionDiagnostics.record(.requestedHEVC, in: .glasses, session: VisionDiagnostics.currentSession,
+      sample: .init(requestedFPS: Int(frameRate)))
     #endif
     do {
       guard let camera = try session.addCamera(config: configuration) else {
